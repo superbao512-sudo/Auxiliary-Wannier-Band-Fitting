@@ -4,6 +4,10 @@ AWBF（Auxiliary Wannier Band Fitting）用已有的 QE、VASP 或 EPW 结果辅
 
 AWBF analyzes existing DFT and Wannier90 data. The project provides a user-level installer, command-line and interactive interfaces, and a runnable MgB₂ post-processing example.
 
+## 超级快速使用
+1 让你的ai接入超算服务器或者本地的liunx环境（指令：连接服务器，这是主机号：……，端口：……，用户：……，密码：……。连上请汇报！）
+2 连接成功后，ai指令：请将dev5安装包安装到：（给一个路径），并且独立运行里面的例子（这部分最好给出你服务器中对应wannier软件位置）。（建议将dev5源代码下载放入服务器中）
+3 安装完成后，你想计算什么材料以及使用QE/VASP\EPW直接告诉ai调用这个软件即可。
 ## dev5 下载
 
 [dev5 预发布](https://github.com/superbao512-sudo/Auxiliary-Wannier-Band-Fitting/releases/tag/v1.1.0-dev5) 提供源码包、Linux x86-64 二进制包和 SHA256SUMS。二进制在 glibc 2.17 环境验证了安装、MgB₂ 出图和扫描规划。
@@ -46,3 +50,5 @@ awbf --backend QE --task all
 - [AI 代理调用说明](AI_USAGE.md)
 
 源码目录包含原有经验规则及其回归检查。安装与示例采用相对项目路径。Wannier90 引擎和本地 Slurm 脚本由计算环境提供。
+
+
