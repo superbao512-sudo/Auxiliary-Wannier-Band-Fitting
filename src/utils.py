@@ -1,6 +1,6 @@
 #!/usr/bin/env python
 # -*- coding: utf-8 -*-
-"""通用配置、路径、命令行和流程调度工具。
+"""功能一、二的数据读取、验证与分析流程。
 
 本程序只读取已有 VASP/QE/EPW 输出文件，给出 Wannier90 初始 projections、
 num_wann、dis_win 和 dis_froz 建议；不会调用任何第一性原理或 Wannier 程序。
@@ -12,43 +12,25 @@ import argparse
 import csv
 import math
 import re
-import shutil
-import sys
-from dataclasses import dataclass
 from pathlib import Path
 from typing import Dict, Iterable, List, Optional, Sequence, Tuple
 
-try:
-    import numpy as np
-    import matplotlib
-
-    matplotlib.use("Agg")
-    import matplotlib.pyplot as plt
-except Exception as exc:  # pragma: no cover - 顶层给出清楚错误，避免 traceback 淹没原因
-    print("Error: 需要可用的 numpy 和 matplotlib。当前 Python 导入失败：%s" % exc, file=sys.stderr)
-    print("建议使用 Codex bundled Python 或重新安装科学计算库。", file=sys.stderr)
-    raise SystemExit(1)
-
-
+import numpy as np
+from .models import Context, StructureInfo, PdosResult, BandData
+from .empirical import (
+    ORBITAL_DEGENERACY, count_num_wann, choose_until, anisotropy_projection,
+    build_recommendations, find_gap_below, window_for_recommendation,
+)
+from .plotting import (
+    setup_plot, save_fig, plot_pdos, plot_bar, plot_band, plot_band_windows,
+    band_plot_options, trunc1, cfg_bool, cfg_float,
+)
 from .default_inputs import DEFAULT_INPUTS_DAT
 from . import workspace
+from . import projection_validation as checks
+from .config import read_settings
 
 APP_ROOT = Path(__file__).resolve().parents[1]
-ORBITAL_DEGENERACY = {
-    "s": 1,
-    "p": 3,
-    "d": 5,
-    "f": 7,
-    "sp3": 4,
-    "px": 1,
-    "py": 1,
-    "pz": 1,
-    "dxy": 1,
-    "dyz": 1,
-    "dz2": 1,
-    "dxz": 1,
-    "dx2-y2": 1,
-}
 FLOAT_RE = r"[-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:[Ee][-+]?\d+)?"
 SUB_ORBITAL_GROUP = {
     "s": "s",
@@ -67,45 +49,6 @@ SUB_ORBITAL_GROUP = {
 DEFAULT_INPUT = DEFAULT_INPUTS_DAT
 
 
-@dataclass
-class Context:
-    backend: str
-    task: str
-    cfg: Dict[str, str]
-    input_dir: Path
-    output_dir: Path
-    warnings: List[str]
-
-
-@dataclass
-class StructureInfo:
-    structure_file: Optional[Path]
-    elements: Dict[str, int]
-    formula: str
-
-
-@dataclass
-class PdosResult:
-    fermi_energy: float
-    e_min: float
-    e_max: float
-    structure: StructureInfo
-    spin_mode: str
-    soc: bool
-    detail_rows: List[Dict[str, object]]
-    summary_rows: List[Dict[str, object]]
-    energy_curves: Dict[str, Tuple[np.ndarray, np.ndarray]]
-    recommendations: List[Dict[str, object]]
-
-
-@dataclass
-class BandData:
-    path: Path
-    k_distances: List[float]
-    bands: List[List[float]]
-    high_symmetry: List[Tuple[float, str]]
-
-
 def write_text(path: Path, text: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(text, encoding="utf-8")
@@ -115,45 +58,12 @@ def fmt_fermi(value: float) -> str:
     return str(value)
 
 
-def trunc1(value: float) -> str:
-    scaled = math.trunc(float(value) * 10.0) / 10.0
-    if scaled == 0:
-        scaled = 0.0
-    return f"{scaled:.1f}"
-
-
-def cfg_float(cfg: Dict[str, str], key: str, default: float) -> float:
-    value = cfg.get(key, "auto").strip()
-    if value.lower() == "auto":
-        return default
-    try:
-        return float(value)
-    except ValueError:
-        return default
-
-
-def cfg_bool(cfg: Dict[str, str], key: str, default: bool) -> bool:
-    value = cfg.get(key, "").strip().lower()
-    if not value:
-        return default
-    return value in {"1", "yes", "true", "on", "y"}
-
-
 def strip_comment(line: str) -> str:
     return line.split("#", 1)[0].strip()
 
 
 def parse_input(path: Path) -> Dict[str, str]:
-    if not path.exists():
-        raise FileNotFoundError(f"缺少配置文件：{path}")
-    cfg: Dict[str, str] = {}
-    for raw in path.read_text(encoding="utf-8").splitlines():
-        line = strip_comment(raw)
-        if not line or "=" not in line:
-            continue
-        key, value = line.split("=", 1)
-        cfg[key.strip().lower()] = value.strip()
-    return cfg
+    return read_settings(path)
 
 
 def resolve_path(text: str, base: Path) -> Path:
@@ -161,86 +71,96 @@ def resolve_path(text: str, base: Path) -> Path:
     return path if path.is_absolute() else (base / path)
 
 
-def backend_input_dir(cfg: Dict[str, str], backend: str) -> Path:
-    root = resolve_path(cfg.get("input_root", "./inputs-file"), workspace.USER_WORK)
-    primary = root / backend
-    return primary
-
-
-def backend_output_dir(cfg: Dict[str, str], backend: str) -> Path:
-    root = resolve_path(cfg.get("output_root", "./outputs-file"), workspace.USER_WORK)
-    out = root / backend
-    out.mkdir(parents=True, exist_ok=True)
-    return out
-
-
 def make_context(args: argparse.Namespace) -> Context:
-    workspace.require_workspace()
-    cfg = parse_input(workspace.config_path())
+    cfg = read_settings(workspace.INPUT_DAT)
     backend = (args.backend or cfg.get("backend", "VASP")).upper()
     task = (args.task or cfg.get("task", "all")).lower()
     if backend not in {"VASP", "QE", "EPW"}:
         raise ValueError("backend 只能是 VASP、QE 或 EPW。")
     if task not in {"projection", "band", "all"}:
         raise ValueError("task 只能是 projection、band 或 all。")
+    if not workspace.backend_input_dir(backend).is_dir():
+        raise FileNotFoundError(f"缺少输入目录：{workspace.backend_input_dir(backend)}")
     return Context(
         backend=backend,
         task=task,
         cfg=cfg,
-        input_dir=backend_input_dir(cfg, backend),
-        output_dir=backend_output_dir(cfg, backend),
+        input_dir=workspace.backend_input_dir(backend),
+        output_dir=workspace.backend_output_dir(backend),
         warnings=[],
     )
 
 
 def find_first(directory: Path, names: Sequence[str]) -> Optional[Path]:
-    for name in names:
-        path = directory / name
-        if path.exists():
-            return path
-    return None
+    return checks.unique_file(directory, names)
 
 
-def parse_vasp_structure(directory: Path) -> StructureInfo:
-    path = find_first(directory, ["POSCAR", "CONTCAR"])
+def _structure(path: Path, atoms: List[str]) -> StructureInfo:
+    if not atoms:
+        raise ValueError(f"无法从 {path} 读取原子。")
+    elements = {}
+    for atom in atoms:
+        elements[atom] = elements.get(atom, 0) + 1
+    return StructureInfo(path, elements, formula_from_elements(elements), atoms)
+
+
+def parse_vasp_structure(directory: Path, path: Optional[Path] = None) -> StructureInfo:
+    path = path or find_first(directory, ["POSCAR", "CONTCAR"])
     if not path:
-        return StructureInfo(None, {}, "unknown")
-    lines = path.read_text(encoding="utf-8", errors="ignore").splitlines()
-    elements: Dict[str, int] = {}
-    if len(lines) >= 7:
-        names = lines[5].split()
-        counts = lines[6].split()
-        if all(re.match(r"^[A-Za-z][A-Za-z0-9_+-]*$", item) for item in names):
-            for name, count in zip(names, counts):
-                if count.isdigit():
-                    elements[name] = elements.get(name, 0) + int(count)
-    return StructureInfo(path, elements, formula_from_elements(elements))
+        raise FileNotFoundError("缺少 VASP 结构文件 POSCAR 或 CONTCAR。")
+    lines = path.read_text(encoding="utf-8-sig", errors="replace").splitlines()
+    if len(lines) < 8:
+        raise ValueError(f"{path} 中缺少 VASP 结构字段。")
+    names, counts = [line.split("!")[0].split() for line in lines[5:7]]
+    if (not names or len(names) != len(counts)
+            or not all(re.fullmatch(r"[A-Z][a-z]?", item) for item in names)
+            or not all(c.isdigit() and int(c) > 0 for c in counts)):
+        raise ValueError(f"{path} 元素名或原子数不合法。")
+    start = 9 if lines[7].strip().lower().startswith("s") else 8
+    n_atoms = sum(map(int, counts))
+    if not lines[start - 1].strip().lower().startswith(("d", "c", "k")) or len(lines) < start + n_atoms:
+        raise ValueError(f"{path} 缺少坐标类型或原子坐标。")
+    for row in lines[start:start + n_atoms]:
+        if len(row.split()) < 3:
+            raise ValueError(f"{path} 原子坐标不完整。")
+        for x in row.split()[:3]:
+            checks.finite(x, f"{path} 坐标")
+    return _structure(path, [name for name, count in zip(names, counts) for _ in range(int(count))])
 
 
-def parse_qe_structure(directory: Path) -> StructureInfo:
-    path = find_first(directory, ["scf.in", "relax.in", "vc-relax.in"])
+def parse_qe_structure(directory: Path, path: Optional[Path] = None) -> StructureInfo:
+    path = path or find_first(directory, ["scf.in", "relax.in", "vc-relax.in"])
     if not path:
-        return StructureInfo(None, {}, "unknown")
-    lines = path.read_text(encoding="utf-8", errors="ignore").splitlines()
-    elements: Dict[str, int] = {}
-    in_positions = False
-    for raw in lines:
-        line = strip_comment(raw)
+        raise FileNotFoundError("缺少含 ATOMIC_POSITIONS 的 QE 结构输入文件。")
+    lines = [strip_comment(raw.split("!", 1)[0]) for raw in
+             path.read_text(encoding="utf-8-sig", errors="replace").splitlines()]
+    starts = [i for i, line in enumerate(lines) if re.match(r"^ATOMIC_POSITIONS\b", line, re.I)]
+    if len(starts) != 1:
+        raise ValueError(f"{path} 必须含唯一的 ATOMIC_POSITIONS 块。")
+    nat = re.search(r"\bnat\s*=\s*(\d+)\b", "\n".join(lines), re.I)
+    atoms = []
+    for line in lines[starts[0] + 1:]:
         if not line:
-            if in_positions:
-                break
             continue
-        upper = line.upper()
-        if upper.startswith("ATOMIC_POSITIONS"):
-            in_positions = True
-            continue
-        if in_positions:
-            if re.match(r"^[A-Z_]+", upper) and not re.match(r"^[A-Z][a-z]?\s+", line):
-                break
-            symbol = line.split()[0]
-            if re.match(r"^[A-Z][a-z]?$", symbol):
-                elements[symbol] = elements.get(symbol, 0) + 1
-    return StructureInfo(path, elements, formula_from_elements(elements))
+        parts = line.split()
+        if not re.fullmatch(r"[A-Z][a-z]?[0-9_-]*", parts[0]):
+            break
+        if len(parts) < 4:
+            raise ValueError(f"{path} 原子坐标不完整：{line}")
+        for x in parts[1:4]:
+            checks.finite(x, f"{path} 坐标")
+        atoms.append(parts[0])
+    if nat and len(atoms) != int(nat.group(1)):
+        raise ValueError(f"{path} 的 ATOMIC_POSITIONS 原子数与 nat 不符。")
+    return _structure(path, atoms)
+
+
+def _read_structure(ctx: Context, required=True):
+    path = checks.structure_file(ctx, required)
+    if path is None:
+        return StructureInfo(None, {}, "unknown")
+    parse = parse_vasp_structure if ctx.backend == "VASP" else parse_qe_structure
+    return parse(ctx.input_dir, path)
 
 
 def formula_from_elements(elements: Dict[str, int]) -> str:
@@ -253,54 +173,37 @@ def formula_from_elements(elements: Dict[str, int]) -> str:
 
 
 def read_fermi(ctx: Context) -> float:
-    manual = ctx.cfg.get("fermi_energy", "auto").strip()
-    if manual.lower() != "auto":
-        try:
-            return float(manual.split()[0].replace(",", ""))
-        except ValueError:
-            ctx.warnings.append("fermi_energy 手动值无法解析，改为从输出文件读取。")
-    if ctx.backend == "VASP":
-        outcar = find_first(ctx.input_dir, ["OUTCAR"])
-        if not outcar:
-            raise FileNotFoundError("缺少 OUTCAR，无法读取 VASP Fermi energy。")
-        value = None
-        for line in outcar.read_text(encoding="utf-8", errors="ignore").splitlines():
-            match = re.search(r"E-fermi\s*:\s*(%s)" % FLOAT_RE, line, re.I)
-            if match:
-                value = float(match.group(1).split()[0])
-            match = re.search(r"\bEFERMI\s*=\s*(%s)" % FLOAT_RE, line, re.I)
-            if match and value is None:
-                value = float(match.group(1).split()[0])
-        if value is None:
-            raise ValueError("OUTCAR 中未找到 E-fermi。")
-        return value
-    scf_out = find_first(ctx.input_dir, ["scf.out", "pw.out"])
-    if not scf_out and ctx.backend == "EPW":
-        scf_out = find_first(workspace.backend_input_dir("QE"), ["scf.out", "pw.out"])
-    if not scf_out:
-        raise FileNotFoundError("缺少 scf.out，无法读取 QE/EPW Fermi energy。")
-    for line in scf_out.read_text(encoding="utf-8", errors="ignore").splitlines():
-        match = re.search(r"Fermi energy is\s+(%s)" % FLOAT_RE, line, re.I)
-        if match:
-            return float(match.group(1))
-    raise ValueError("scf.out 中未找到 Fermi energy。")
+    return checks.fermi_and_source(ctx)[0]
 
 
 def detect_spin(ctx: Context) -> Tuple[str, bool]:
-    spin_mode = ctx.cfg.get("spin_mode", "auto").lower()
-    if spin_mode != "auto":
-        return spin_mode, "soc" in spin_mode or "noncol" in spin_mode
-    text = ""
-    for name in ["OUTCAR", "scf.in", "scf.out"]:
-        path = ctx.input_dir / name
-        if path.exists():
-            text += "\n" + path.read_text(encoding="utf-8", errors="ignore").lower()
-    soc = any(key in text for key in ["lsorbit", "lspinorb", "noncolin", "non-collinear"])
+    mode = ctx.cfg.get("spin_mode", "auto").strip().lower()
+    if mode != "auto":
+        return mode, mode in {"soc", "soc_noncollinear", "spinor"}
+    # VASP always prints LSORBIT and LNONCOLLINEAR, including false settings.
+    paths = [checks.fermi_file(ctx, required=False)]
+    if ctx.backend != "VASP":
+        paths.append(checks.structure_file(ctx))
+    soc = noncollinear = polarized = False
+    for path in paths:
+        if not path:
+            continue
+        with path.open(encoding="utf-8", errors="replace") as handle:
+            for raw in handle:
+                line = strip_comment(raw.split("!", 1)[0]).lower()
+                for key, value in re.findall(r"\b(lsorbit|lspinorb|lnoncollinear|noncolin|ispin|nspin)\s*=\s*\.?(\w+)", line):
+                    enabled = value in {"true", "t", "1"}
+                    if key in {"lsorbit", "lspinorb"}:
+                        soc = enabled
+                    elif key in {"lnoncollinear", "noncolin"}:
+                        noncollinear = enabled
+                    else:
+                        polarized = value == "2"
     if soc:
         return "soc_noncollinear", True
-    if any(key in text for key in ["ispin  =      2", "ispin = 2", "nspin=2", "nspin = 2"]):
-        return "spin_polarized", False
-    return "nonspin", False
+    if noncollinear:
+        return "noncollinear", False
+    return ("spin_polarized" if polarized else "nonspin"), False
 
 
 def is_relative_energy(energies: np.ndarray, fermi: float) -> bool:
@@ -327,7 +230,7 @@ def convert_to_absolute_energy(
 def read_numeric_table(path: Path) -> Tuple[List[str], np.ndarray]:
     header: List[str] = []
     rows: List[List[float]] = []
-    for raw in path.read_text(encoding="utf-8", errors="ignore").splitlines():
+    for number, raw in enumerate(path.read_text(encoding="utf-8-sig", errors="replace").splitlines(), 1):
         line = raw.strip()
         if not line:
             continue
@@ -336,31 +239,52 @@ def read_numeric_table(path: Path) -> Tuple[List[str], np.ndarray]:
             if tokens and any(token.lower().startswith(("energy", "e(")) for token in tokens):
                 header = tokens
             continue
-        parts = line.split()
+        parts = line.split("#", 1)[0].split()
+        if rows and len(parts) != len(rows[0]):
+            raise ValueError(f"{path}:{number} PDOS 列数不一致。")
         try:
-            rows.append([float(part.replace("D", "E")) for part in parts])
-        except ValueError:
-            continue
-    if not rows:
-        return header, np.empty((0, 0))
-    width = max(len(row) for row in rows)
-    clean = [row for row in rows if len(row) == width]
-    return header, np.array(clean, dtype=float)
+            row = [float(x.replace("D", "E").replace("d", "e")) for x in parts]
+        except ValueError as exc:
+            raise ValueError(f"{path}:{number} PDOS 含非法数值。") from exc
+        rows.append(row)
+    if not rows or len(rows[0]) < 2:
+        raise ValueError(f"{path} PDOS 数据为空或缺列。")
+    data = np.asarray(rows, dtype=float)
+    if not np.isfinite(data).all():
+        raise ValueError(f"{path} PDOS 包含 NaN 或 Inf。")
+    return header, data
+
+
+def _pdos_grid(ctx, path, energies, fermi, reference):
+    if is_relative_energy(energies, fermi):
+        energies = energies + fermi
+        msg = "按原能量识别规则将相对能量 PDOS 加上 E_F，请核对文件的能量零点。"
+        if msg not in ctx.warnings:
+            ctx.warnings.append(msg)
+    lo, hi = fermi_interval(ctx, fermi)
+    checks.validate_energy_grid(path, energies, (lo, hi), reference)
+    if reference is None and (lo < energies[0] - 1e-7 or hi > energies[-1] + 1e-7):
+        ctx.warnings.append(f"PDOS 数据范围 [{energies[0]}, {energies[-1]}] eV 未完整覆盖积分窗口 "
+                            f"[{lo}, {hi}] eV，按原规则仅积分实际网格点。")
+    return energies
 
 
 def integrate_vasp_pdos(ctx: Context, fermi: float) -> Tuple[List[Dict[str, object]], Dict[str, Tuple[np.ndarray, np.ndarray]]]:
     rows: List[Dict[str, object]] = []
     curves: Dict[str, Tuple[np.ndarray, np.ndarray]] = {}
-    for path in sorted(ctx.input_dir.glob(ctx.cfg.get("vasp_pdos", "PDOS_*.dat"))):
+    reference = None
+    for path in checks.pdos_files(ctx):
         header, data = read_numeric_table(path)
-        if data.size == 0 or data.shape[1] < 2:
-            ctx.warnings.append(f"PDOS 文件为空或格式无法识别：{path.name}")
-            continue
-        element = parse_element_from_name(path.name) or "X"
-        energies = data[:, 0]
-        if is_relative_energy(energies, fermi):
-            energies = energies + fermi
+        element = parse_element_from_name(path.name)
+        if not element:
+            raise ValueError(f"{path} 无法识别元素。")
+        energies = _pdos_grid(ctx, path, data[:, 0], fermi, reference)
+        reference = energies
+        if (header and len(header) != data.shape[1]) or (not header and data.shape[1] > 11):
+            raise ValueError(f"{path} PDOS 列数与表头或受支持的轨道顺序不一致。")
         column_names = normalize_vasp_columns(header, data.shape[1])
+        if any(name.lower() not in set(SUB_ORBITAL_GROUP) | {"dx2", "tot", "total"} for name in column_names[1:]):
+            raise ValueError(f"{path} PDOS 轨道列不支持，请检查自旋和轨道格式。")
         total_curve = np.zeros_like(energies)
         for index, orbital in enumerate(column_names[1:], start=1):
             if orbital.lower() in {"tot", "total"}:
@@ -395,27 +319,17 @@ def parse_element_from_name(name: str) -> Optional[str]:
 
 
 def integrate_qe_pdos(ctx: Context, fermi: float) -> Tuple[List[Dict[str, object]], Dict[str, Tuple[np.ndarray, np.ndarray]]]:
-    directory = ctx.input_dir
-    if ctx.backend == "EPW" and not list(directory.glob("*.pdos.pdos_atm*")):
-        fallback = workspace.backend_input_dir("QE")
-        if fallback.exists():
-            directory = fallback
-            ctx.warnings.append("EPW 目录未找到 PDOS，已回退读取 QE 输入目录。")
     rows: List[Dict[str, object]] = []
     curve_acc: Dict[str, Tuple[np.ndarray, np.ndarray]] = {}
-    for path in sorted(directory.glob("*.pdos.pdos_atm*")):
-        parsed = re.search(r"atm#(\d+)\(([^)]+)\).*?\(([spdf])\)", path.name)
-        if not parsed:
-            ctx.warnings.append(f"QE PDOS 文件名无法识别：{path.name}")
-            continue
-        atom_index, element, shell = parsed.group(1), parsed.group(2), parsed.group(3)
+    reference = None
+    for path in checks.pdos_files(ctx):
+        parsed = checks.qe_pdos_name(path)
+        atom_index, element, shell = parsed["atom"], parsed["element"], parsed["shell"]
         _header, data = read_numeric_table(path)
-        if data.size == 0 or data.shape[1] < 2:
-            ctx.warnings.append(f"PDOS 文件为空或格式无法识别：{path.name}")
-            continue
-        energies = data[:, 0]
-        if is_relative_energy(energies, fermi):
-            energies = energies + fermi
+        if shell == "f" or data.shape[1] != 2 + ORBITAL_DEGENERACY[shell]:
+            raise ValueError(f"{path.name} 的 PDOS 列数或壳层不受支持，预期 E、LDOS、各分轨道列（非自旋 s/p/d）。")
+        energies = _pdos_grid(ctx, path, data[:, 0], fermi, reference)
+        reference = energies
         orbital_columns = qe_orbital_columns(shell, data.shape[1] - 1)
         total_curve = np.zeros_like(energies)
         for orbital, column in orbital_columns:
@@ -460,7 +374,10 @@ def make_pdos_row(
     low, high = fermi_interval(ctx, fermi)
     mask = (energies >= low) & (energies <= high)
     if np.count_nonzero(mask) >= 2:
-        weight = float(np.trapezoid(values[mask], energies[mask]))
+        integrate = getattr(np, "trapezoid", None) or np.trapz
+        weight = float(integrate(values[mask], energies[mask]))
+        if not math.isfinite(weight):
+            raise ValueError("PDOS 积分结果不是有限数值。")
     else:
         weight = 0.0
     return {
@@ -477,13 +394,19 @@ def make_pdos_row(
 
 def fermi_interval(ctx: Context, fermi: float) -> Tuple[float, float]:
     parts = ctx.cfg.get("fermi_interval", "-2 2").replace(",", " ").split()
-    lo, hi = (float(parts[0]), float(parts[1])) if len(parts) >= 2 else (-2.0, 2.0)
-    return fermi + lo, fermi + hi
+    if len(parts) != 2:
+        raise ValueError("fermi_interval 需要两个有限数值。")
+    lo, hi = [checks.finite(x, "fermi_interval") for x in parts]
+    if lo >= hi:
+        raise ValueError("fermi_interval 必须递增。")
+    return checks.finite(fermi + lo, "fermi_interval"), checks.finite(fermi + hi, "fermi_interval")
 
 
 def aggregate_pdos(rows: List[Dict[str, object]]) -> List[Dict[str, object]]:
     grouped: Dict[Tuple[str, str], float] = {}
     total = sum(float(row["integral_weight"]) for row in rows)
+    if not math.isfinite(total) or total <= 0:
+        raise ValueError("费米窗口内的 PDOS 总权重为零或无效，无法推荐轨道。")
     for row in rows:
         key = (str(row["element"]), str(row["orbital_group"]))
         grouped[key] = grouped.get(key, 0.0) + float(row["integral_weight"])
@@ -503,112 +426,28 @@ def aggregate_pdos(rows: List[Dict[str, object]]) -> List[Dict[str, object]]:
     return summary
 
 
-def count_num_wann(projections: Sequence[str], elements: Dict[str, int]) -> int:
-    total = 0
-    for projection in projections:
-        if ":" not in projection:
-            continue
-        element, orbital_text = projection.split(":", 1)
-        atom_count = elements.get(element.strip(), 1)
-        orbitals = [item.strip() for item in orbital_text.split(",") if item.strip()]
-        total += atom_count * sum(ORBITAL_DEGENERACY.get(orb, 1) for orb in orbitals)
-    return total
+def _projection_provenance(ctx):
+    pdos = checks.pdos_files(ctx)
+    ef, source = checks.fermi_and_source(ctx)
+    structure = _read_structure(ctx)
+    checks.validate_sources(ctx, structure, pdos)
+    files = [structure.structure_file]
+    if source != "input.dat:fermi_energy" or ctx.cfg.get("spin_mode", "auto").lower() == "auto":
+        files.append(checks.fermi_file(ctx, required=False))
+    settings = {
+        "fermi_interval": list(fermi_interval(ctx, 0.0)),
+        "projection_threshold_1": float(ctx.cfg.get("projection_threshold_1", "0.85")),
+        "projection_threshold_2": float(ctx.cfg.get("projection_threshold_2", "0.95")),
+        "orbital_anisotropy_ratio": float(ctx.cfg.get("orbital_anisotropy_ratio", "3.0")),
+        "spin_mode": ctx.cfg.get("spin_mode", "auto"),
+    }
+    meta = checks.provenance(ctx, "projection", ef, source, files + pdos, settings)
+    return structure, meta
 
 
-def choose_until(summary: Sequence[Dict[str, object]], threshold: float) -> Tuple[List[str], float]:
-    projections: List[str] = []
-    cumulative = 0.0
-    for row in summary:
-        projections.append(f"{row['element']}:{row['orbital_group']}")
-        cumulative += float(row["percent"]) / 100.0
-        if cumulative >= threshold:
-            break
-    if not projections and summary:
-        row = summary[0]
-        projections.append(f"{row['element']}:{row['orbital_group']}")
-        cumulative = float(row["percent"]) / 100.0
-    return projections, cumulative
-
-
-def anisotropy_projection(
-    detail_rows: Sequence[Dict[str, object]],
-    base: Sequence[str],
-    ratio: float,
-) -> Tuple[Optional[List[str]], List[str]]:
-    by_element_group: Dict[Tuple[str, str], List[Dict[str, object]]] = {}
-    for row in detail_rows:
-        group = str(row["orbital_group"])
-        orbital = str(row["orbital"])
-        if group in {"p", "d"} and orbital != group:
-            by_element_group.setdefault((str(row["element"]), group), []).append(row)
-    replacements: Dict[str, List[str]] = {}
-    reasons: List[str] = []
-    base_set = set(base)
-    for (element, group), rows in by_element_group.items():
-        projection_key = f"{element}:{group}"
-        if projection_key not in base_set:
-            continue
-        by_orbital: Dict[str, float] = {}
-        for row in rows:
-            by_orbital[str(row["orbital"])] = by_orbital.get(str(row["orbital"]), 0.0) + float(row["integral_weight"])
-        nonzero = [value for value in by_orbital.values() if value > 0]
-        if len(nonzero) >= 2 and max(nonzero) / min(nonzero) >= ratio:
-            dominant = max(by_orbital, key=by_orbital.get)
-            replacements[projection_key] = [f"{element}:{dominant}"]
-            reasons.append(f"{element}:{dominant} 明显强于同壳层其他分轨道。")
-    if not replacements:
-        return None, []
-    resolved: List[str] = []
-    for projection in base:
-        resolved.extend(replacements.get(projection, [projection]))
-    return resolved, reasons
-
-
-def build_recommendations(ctx: Context, result: PdosResult) -> List[Dict[str, object]]:
-    threshold1 = float(ctx.cfg.get("projection_threshold_1", "0.85"))
-    threshold2 = float(ctx.cfg.get("projection_threshold_2", "0.95"))
-    projections1, cumulative1 = choose_until(result.summary_rows, threshold1)
-    projections2, cumulative2 = choose_until(result.summary_rows, threshold2)
-    recs = [
-        {
-            "index": 1,
-            "title": "Priority recommendation",
-            "projections": projections1,
-            "num_wann": count_num_wann(projections1, result.structure.elements),
-            "cumulative": cumulative1,
-            "reason": "该方案使用费米窗口内最主要的元素-轨道壳层。",
-        },
-        {
-            "index": 2,
-            "title": "Expanded recommendation",
-            "projections": projections2,
-            "num_wann": count_num_wann(projections2, result.structure.elements),
-            "cumulative": cumulative2,
-            "reason": "该方案包含更多杂化轨道，对复杂能带更稳健。",
-        },
-    ]
-    resolved, reasons = anisotropy_projection(
-        result.detail_rows,
-        projections2,
-        float(ctx.cfg.get("orbital_anisotropy_ratio", "3.0")),
-    )
-    if resolved:
-        recs.append(
-            {
-                "index": 3,
-                "title": "Orbital-resolved recommendation",
-                "projections": resolved,
-                "num_wann": count_num_wann(resolved, result.structure.elements),
-                "cumulative": cumulative2,
-                "reason": "；".join(reasons),
-            }
-        )
-    return recs
-
-
-def run_projection(ctx: Context) -> PdosResult:
-    fermi = read_fermi(ctx)
-    structure = parse_vasp_structure(ctx.input_dir) if ctx.backend == "VASP" else parse_qe_structure(ctx.input_dir)
+def _calculate_projection(ctx: Context) -> PdosResult:
+    structure, meta = _projection_provenance(ctx)
+    fermi = meta["fermi_energy"]
     spin_mode, soc = detect_spin(ctx)
     if ctx.backend == "VASP":
         detail_rows, curves = integrate_vasp_pdos(ctx, fermi)
@@ -627,8 +466,14 @@ def run_projection(ctx: Context) -> PdosResult:
         summary_rows=summary_rows,
         energy_curves=curves,
         recommendations=[],
+        provenance=meta,
     )
     result.recommendations = build_recommendations(ctx, result)
+    return result
+
+
+def run_projection(ctx: Context) -> PdosResult:
+    result = _calculate_projection(ctx)
     write_projection_outputs(ctx, result)
     return result
 
@@ -673,12 +518,17 @@ def write_projection_outputs(ctx: Context, result: PdosResult) -> None:
     )
 
 
+    grid = next(iter(result.energy_curves.values()))[0]
+    report = dict(result.provenance, formula=result.structure.formula, elements=result.structure.elements,
+                  atoms=result.structure.atoms, spin_mode=result.spin_mode, soc=result.soc,
+                  energy_reference="absolute_eV", fermi_interval_eV=[result.e_min, result.e_max],
+                  pdos_range_eV=[float(grid[0]), float(grid[-1])], summary=result.summary_rows,
+                  recommendations=result.recommendations, warnings=list(ctx.warnings))
+    checks.write_report(ctx.output_dir / "projection_suggestion.json", report)
+
+
 def projection_markdown(ctx: Context, result: PdosResult) -> str:
-    pdos_files = sorted(path.name for path in ctx.input_dir.glob("PDOS_*.dat"))
-    if ctx.backend != "VASP":
-        pdos_files = sorted(path.name for path in ctx.input_dir.glob("*.pdos.pdos_atm*"))
-    if not pdos_files and ctx.backend == "EPW":
-        pdos_files = sorted(path.name for path in workspace.backend_input_dir("QE").glob("*.pdos.pdos_atm*"))
+    pdos_files = checks.pdos_files(ctx)
     lines = [
         "# Projection Suggestion",
         "",
@@ -689,6 +539,7 @@ def projection_markdown(ctx: Context, result: PdosResult) -> str:
         f"- Structure file: {result.structure.structure_file or 'not found'}",
         f"- PDOS files: {len(pdos_files)} files",
         f"- Fermi energy: {fmt_fermi(result.fermi_energy)} eV",
+        f"- Fermi source: {result.provenance.get('fermi_source', 'unspecified')}",
         f"- Fermi interval: [{result.e_min:.6f}, {result.e_max:.6f}] eV",
         f"- Spin mode: {result.spin_mode}",
         f"- SOC: {result.soc}",
@@ -753,50 +604,6 @@ def projection_markdown(ctx: Context, result: PdosResult) -> str:
     return "\n".join(lines) + "\n"
 
 
-def setup_plot() -> None:
-    plt.rcParams["font.family"] = "Times New Roman"
-    plt.rcParams["axes.unicode_minus"] = False
-
-
-def save_fig(path_base: Path, dpi: int = 300) -> None:
-    path_base.parent.mkdir(parents=True, exist_ok=True)
-    plt.tight_layout()
-    plt.savefig(path_base.with_suffix(".png"), dpi=dpi, facecolor="white")
-    plt.savefig(path_base.with_suffix(".pdf"), dpi=dpi, facecolor="white")
-    plt.close()
-
-
-def plot_pdos(ctx: Context, result: PdosResult) -> None:
-    setup_plot()
-    plt.figure(figsize=(7.2, 4.6))
-    for label, (energies, values) in result.energy_curves.items():
-        plt.plot(energies, values, label=label, lw=1.2)
-    plt.axvline(result.fermi_energy, color="k", ls="--", lw=1.0, label="Fermi energy")
-    plt.xlabel("Energy (eV)")
-    plt.ylabel("PDOS")
-    plt.title("DFT PDOS")
-    if result.energy_curves:
-        plt.legend(fontsize=8)
-    save_fig(ctx.output_dir / "dft_pdos_plot")
-
-
-def plot_bar(path_base: Path, data: Sequence[Tuple[str, float]], title: str) -> None:
-    setup_plot()
-    data = [(label, value) for label, value in data if value > 0]
-    if not data:
-        data = [("none", 0.0)]
-    labels, values = zip(*data[:40])
-    width = max(7.2, min(16.0, 0.35 * len(labels) + 5.0))
-    plt.figure(figsize=(width, 4.8))
-    bars = plt.bar(range(len(labels)), values, color="#4C78A8")
-    plt.ylabel("Percent (%)")
-    plt.title(title)
-    plt.xticks(range(len(labels)), labels, rotation=55, ha="right", fontsize=8)
-    for bar, value in zip(bars, values):
-        plt.text(bar.get_x() + bar.get_width() / 2, bar.get_height(), f"{value:.1f}%", ha="center", va="bottom", fontsize=7)
-    save_fig(path_base)
-
-
 def parse_projection_file(path: Path) -> Tuple[float, List[Dict[str, object]]]:
     if not path.exists():
         raise FileNotFoundError("projection_suggestion.md not found and function 1 failed.")
@@ -822,16 +629,19 @@ def manual_num_band_recommendations(ctx: Context) -> List[Dict[str, object]]:
     value = ctx.cfg.get("num_band", "auto").strip()
     if value.lower() == "auto":
         raise ValueError(
-            "功能二未找到 projection_suggestion.md，且 input.dat 中 num_band=auto。"
+            "功能二未找到可验证的 projection_suggestion.json，且 input.dat 中 num_band=auto。"
             "请先运行功能一，或在功能二区域手动设置 num_band 为整数。"
         )
     try:
-        num_band = int(float(value))
+        parsed = checks.finite(value, "num_band")
+        if not parsed.is_integer():
+            raise ValueError("num_band 必须为整数。")
+        num_band = int(parsed)
     except ValueError as exc:
         raise ValueError(f"input.dat 中 num_band 无法解析为整数：{value}") from exc
     if num_band <= 0:
         raise ValueError("input.dat 中 num_band 必须为正整数。")
-    ctx.warnings.append("未读取到功能一 projection_suggestion.md，功能二使用 input.dat 中的 num_band 手动生成能带窗口建议。")
+    ctx.warnings.append("功能二使用显式 num_band，未从已有投影报告读取轨道。")
     return [
         {
             "index": 1,
@@ -844,24 +654,16 @@ def manual_num_band_recommendations(ctx: Context) -> List[Dict[str, object]]:
 def read_band(ctx: Context, fermi: float) -> BandData:
     if ctx.backend == "VASP":
         path = resolve_auto_file(ctx, ctx.cfg.get("vasp_band_file", "auto"), ["BAND.dat", "Band.dat", "band.dat"])
-        bands, kdist = parse_band_file(path)
-        labels = parse_klabels(resolve_auto_file(ctx, ctx.cfg.get("vasp_klabels_file", "auto"), ["KLABELS"], required=False))
+        kpath = resolve_auto_file(ctx, ctx.cfg.get("vasp_klabels_file", "auto"), ["KLABELS"], required=False)
     else:
-        directory = ctx.input_dir
-        path = resolve_auto_file(ctx, ctx.cfg.get("qe_band_gnu", "auto"), ["band.dat.gnu"], required=False)
-        if path is None and ctx.backend == "EPW":
-            fallback = workspace.backend_input_dir("QE")
-            path = find_first(fallback, ["band.dat.gnu"])
-            directory = fallback
-            ctx.warnings.append("EPW 目录未找到 band.dat.gnu，已回退读取 QE 输入目录。")
-        if path is None:
-            raise FileNotFoundError("缺少 band.dat.gnu。")
-        bands, kdist = parse_band_file(path)
-        labels = parse_klabels(find_first(directory, ["band.out", "bands.out", "fit.in"]))
-    band_array = np.array(bands, dtype=float)
-    band_array = convert_to_absolute_energy(ctx.backend, "dft", band_array, fermi)
-    bands = band_array.tolist()
-    return BandData(path=path, k_distances=kdist, bands=bands, high_symmetry=labels)
+        path = resolve_auto_file(ctx, ctx.cfg.get("qe_band_gnu", "auto"), ["band.dat.gnu"])
+        kpath = resolve_auto_file(ctx, ctx.cfg.get("qe_kpath_file", "auto"), ["band.out", "bands.out", "fit.in"], required=False)
+    bands, kdist = parse_band_file(path)
+    band_array = convert_to_absolute_energy(ctx.backend, "dft", np.asarray(bands, dtype=float), fermi)
+    if not np.isfinite(band_array).all():
+        raise ValueError(f"{path} 非有限能带能量。")
+    return BandData(path=path, k_distances=kdist, bands=band_array.tolist(),
+                    high_symmetry=parse_klabels(kpath), labels_path=kpath)
 
 
 def read_eigenval_energy_range(path: Optional[Path]) -> Optional[Tuple[float, float]]:
@@ -901,51 +703,61 @@ def detect_vasp_relative_band(ctx: Context, flat: np.ndarray, fermi: float, fall
 
 
 def resolve_auto_file(ctx: Context, value: str, names: Sequence[str], required: bool = True) -> Optional[Path]:
-    if value and value.lower() != "auto":
-        path = resolve_path(value, ctx.input_dir)
-        if path.exists():
-            return path
-    path = find_first(ctx.input_dir, names)
-    if required and path is None:
-        raise FileNotFoundError("缺少文件：%s" % " / ".join(names))
-    return path
+    return checks.source_path(ctx, value, names, required)
 
 
 def parse_band_file(path: Path) -> Tuple[List[List[float]], List[float]]:
-    blocks: List[List[Tuple[float, float]]] = []
-    current: List[Tuple[float, float]] = []
-    multicol_rows: List[List[float]] = []
-    for raw in path.read_text(encoding="utf-8", errors="ignore").splitlines():
-        line = raw.strip()
-        if not line:
-            if current:
-                blocks.append(current)
-                current = []
-            continue
-        if line.startswith("#"):
-            if "Band-Index" in line and current:
-                blocks.append(current)
-                current = []
-            continue
-        parts = line.split()
-        try:
-            nums = [float(part.replace("D", "E")) for part in parts]
-        except ValueError:
-            continue
-        if len(nums) == 2:
-            current.append((nums[0], nums[1]))
-        elif len(nums) > 2:
-            multicol_rows.append(nums)
+    """Read multicolumn tables or blank-separated bands, including snake paths."""
+    blocks = []
+    current = []
+    width = None
+    declared = None
+    with path.open(encoding="utf-8-sig", errors="replace") as handle:
+        for lineno, raw in enumerate(handle, 1):
+            line = raw.strip()
+            if not line or line.startswith("#"):
+                if current and width == 2 and (not line or "band-index" in line.lower()):
+                    blocks.append(current)
+                    current = []
+                match = re.search(r"NKPTS\s*&\s*NBANDS\s*:\s*(\d+)\s+(\d+)", line, re.I)
+                if match:
+                    declared = tuple(map(int, match.groups()))
+                continue
+            fields = line.split("#", 1)[0].split()
+            if width is None:
+                width = len(fields)
+            if len(fields) != width or width < 2:
+                raise ValueError(f"{path}:{lineno} 能带数据列数不一致或不足。")
+            try:
+                row = [float(v.replace("D", "E").replace("d", "e")) for v in fields]
+            except ValueError as exc:
+                raise ValueError(f"{path}:{lineno} 能带数据含非法数值。") from exc
+            if not all(math.isfinite(x) for x in row):
+                raise ValueError(f"{path}:{lineno} 能带数据含 NaN 或 Inf。")
+            current.append(row)
     if current:
         blocks.append(current)
-    if multicol_rows:
-        arr = np.array(multicol_rows, dtype=float)
-        kdist = arr[:, 0].tolist()
-        return [arr[:, i].tolist() for i in range(1, arr.shape[1])], kdist
     if not blocks:
-        raise ValueError(f"能带文件无法解析：{path}")
-    kdist = [point[0] for point in blocks[0]]
-    return [[point[1] for point in block] for block in blocks], kdist
+        raise ValueError(f"能带文件为空：{path}")
+    grid = np.array([row[0] for row in blocks[0]])
+    if len(grid) < 2 or np.any(np.diff(grid) < 0) or grid[0] == grid[-1]:
+        raise ValueError(f"{path} 首条能带的 k 距离网格无效。")
+    if width > 2:
+        bands = np.array(blocks[0])[:, 1:].T.tolist()
+    else:
+        bands = []
+        for idx, block in enumerate(blocks, 1):
+            array = np.array(block)
+            if len(array) != len(grid):
+                raise ValueError(f"{path} 第 {idx} 条能带的 k 点数不一致。")
+            if array[0, 0] > array[-1, 0]:
+                array = array[::-1]
+            if not np.allclose(array[:, 0], grid, rtol=0, atol=1e-7):
+                raise ValueError(f"{path} 第 {idx} 条能带的 k 距离网格不一致。")
+            bands.append(array[:, 1].tolist())
+    if declared and declared != (len(grid), len(bands)):
+        raise ValueError(f"{path} 文件头声明的 k 点数或能带数与实际数据不符。")
+    return bands, grid.tolist()
 
 
 def parse_klabels(path: Optional[Path]) -> List[Tuple[float, str]]:
@@ -974,7 +786,7 @@ def parse_klabels(path: Optional[Path]) -> List[Tuple[float, str]]:
                 x = float(coord)
             except ValueError:
                 continue
-            if not re.match(r"^[A-Za-zΓ|_][A-Za-z0-9Γ|_.-]*$", label):
+            if not math.isfinite(x) or not re.match(r"^[A-Za-zΓ|_][A-Za-z0-9Γ|_.-]*$", label):
                 continue
             label = label.replace("GAMMA", "Γ").replace("Gamma", "Γ")
             labels.append((x, label))
@@ -1004,129 +816,125 @@ def band_stats(ctx: Context, data: BandData, fermi: float) -> List[Dict[str, obj
     return rows
 
 
-def find_gap_below(stats: Sequence[Dict[str, object]], fermi: float, threshold: float) -> Optional[Tuple[int, float]]:
-    best: Optional[Tuple[int, float, float]] = None
-    ordered = sorted(stats, key=lambda row: int(row["band_index"]))
-    for left, right in zip(ordered[:-1], ordered[1:]):
-        left_max = float(left["energy_max_eV"])
-        right_min = float(right["energy_min_eV"])
-        if left_max < right_min < fermi and right_min - left_max >= threshold:
-            gap = 0.5 * (left_max + right_min)
-            distance = fermi - gap
-            candidate = (int(right["band_index"]), gap, distance)
-            if best is None or distance < best[2]:
-                best = candidate
-    return (best[0], best[1]) if best else None
-
-
-def window_for_recommendation(
-    ctx: Context,
-    stats: Sequence[Dict[str, object]],
-    rec: Dict[str, object],
-    fermi: float,
-) -> Dict[str, object]:
-    nbands = len(stats)
-    m = max(1, min(int(rec["num_wann"]), nbands))
-    extra = max(0, int(float(ctx.cfg.get("extra_bands_for_diswin", "8"))))
-    force_rule = ctx.cfg.get("force_rule", "auto").lower()
-    threshold = float(ctx.cfg.get("min_gap_threshold", "0.05"))
-    cross = [int(row["band_index"]) for row in stats if str(row["cross_fermi"]) == "true"]
-    gap = find_gap_below(stats, fermi, threshold)
-    use_rule1 = gap is not None and force_rule != "rule2"
-    if force_rule == "rule1" and gap is None:
-        ctx.warnings.append("force_rule=rule1，但未找到满足阈值的费米能级下方空带区域，已回退规则二。")
-        use_rule1 = False
-    if use_rule1 and gap:
-        start, egap = gap
-        end = min(nbands, start + m - 1)
-        dis_froz_max_idx = min(nbands, start + m)
-        dis_win_max_idx = min(nbands, start + m + extra)
-        covered = set(range(start, end + 1))
-        warnings = []
-        if any(index not in covered for index in cross):
-            warnings.append("The current num_wann does not include all bands crossing the Fermi level.")
-        return {
-            "projection_index": rec["index"],
-            "projections": rec["projections"],
-            "num_wann": rec["num_wann"],
-            "num_bands": nbands,
-            "fit_start": start,
-            "fit_end": end,
-            "dis_win_min": egap,
-            "dis_win_max": float(stats[dis_win_max_idx - 1]["energy_max_eV"]),
-            "dis_froz_min": egap,
-            "dis_froz_max": float(stats[dis_froz_max_idx - 1]["energy_min_eV"]),
-            "rule": "规则一",
-            "warnings": warnings,
-            "reason": "费米能级下方存在满足阈值的空带区域。",
-        }
-    above_count = max(1, int(round(m * float(ctx.cfg.get("above_fermi_ratio", "0.30")))))
-    first_above = next((int(row["band_index"]) for row in stats if float(row["energy_min_eV"]) > fermi), nbands)
-    start = max(1, min(nbands - m + 1, first_above - (m - above_count)))
-    if cross:
-        start = min(start, min(cross))
-        start = max(1, min(start, max(cross) - m + 1))
-    end = min(nbands, start + m - 1)
-    lo_idx = max(1, start - extra)
-    hi_idx = min(nbands, end + extra)
-    froz_hi_idx = min(nbands, end + 1)
-    warnings = []
-    if len(cross) > int(rec["num_wann"]):
-        warnings.append("Critical Warning: The number of bands crossing the Fermi level is larger than num_wann.")
-    if gap is None:
-        warnings.append("未找到合适空带区域，已使用规则二。")
-    return {
-        "projection_index": rec["index"],
-        "projections": rec["projections"],
-        "num_wann": rec["num_wann"],
-        "num_bands": nbands,
-        "fit_start": start,
-        "fit_end": end,
-        "dis_win_min": float(stats[lo_idx - 1]["energy_min_eV"]),
-        "dis_win_max": float(stats[hi_idx - 1]["energy_max_eV"]),
-        "dis_froz_min": float(stats[start - 1]["energy_max_eV"]),
-        "dis_froz_max": float(stats[froz_hi_idx - 1]["energy_min_eV"]),
-        "rule": "规则二",
-        "warnings": warnings,
-        "reason": "围绕费米能级选择目标能带并保留一定比例的费米能级以上能带。",
+def _band_inputs(ctx: Context, projection_result: Optional[PdosResult]):
+    fermi, source = checks.fermi_and_source(ctx)
+    projection = None
+    if projection_result is not None:
+        structure, meta = _projection_provenance(ctx)
+        if meta != projection_result.provenance:
+            raise ValueError("当前输入与同次投影计算来源不一致，请重新运行。")
+        recs = projection_result.recommendations
+        projection = meta["input_fingerprint"]
+    elif ctx.cfg.get("num_band", "auto").strip().lower() != "auto":
+        structure = _read_structure(ctx, required=False)
+        recs = manual_num_band_recommendations(ctx)
+    else:
+        path = ctx.output_dir / "projection_suggestion.json"
+        if not path.is_file():
+            raise ValueError("找不到可验证的 projection_suggestion.json。不会复用旧 Markdown，"
+                             "请先运行 projection，或在 input.dat 手动设置 num_band。")
+        structure, meta = _projection_provenance(ctx)
+        report = checks.verify_report(path, meta)
+        recs = report["recommendations"]
+        projection = meta["input_fingerprint"]
+        ctx.warnings.extend(w for w in report.get("warnings", []) if w not in ctx.warnings)
+    data = read_band(ctx, fermi)
+    stats = band_stats(ctx, data, fermi)
+    settings = {
+        "num_band": ctx.cfg.get("num_band", "auto") if projection is None else "from_projection",
+        "projection_input_fingerprint": projection,
+        "force_rule": ctx.cfg.get("force_rule", "auto"),
+        "min_gap_threshold": float(ctx.cfg.get("min_gap_threshold", "0.05")),
+        "above_fermi_ratio": float(ctx.cfg.get("above_fermi_ratio", "0.30")),
+        "extra_bands_for_diswin": int(float(ctx.cfg.get("extra_bands_for_diswin", "8"))),
     }
+    files = [data.path, data.labels_path, structure.structure_file]
+    if source != "input.dat:fermi_energy":
+        files.append(Path(source))
+    provenance = checks.provenance(ctx, "band", fermi, source, files, settings)
+    windows = []
+    for rec in recs:
+        if not 1 <= int(rec["num_wann"]) <= len(stats):
+            if projection is None:
+                raise ValueError(f"手动 num_band={rec['num_wann']} 超出可用能带范围 1..{len(stats)}。")
+            ctx.warnings.append(f"建议 {rec['index']} 的 num_wann={rec['num_wann']} 超出实际能带数 "
+                                f"{len(stats)}，请增加 DFT 空带，不能直接使用此窗口。")
+        window = window_for_recommendation(ctx, stats, rec, fermi)
+        _check_window(window, data)
+        ctx.warnings.extend(w for w in window["warnings"] if w not in ctx.warnings)
+        windows.append(window)
+    return data, stats, windows, structure, provenance
+
+
+def _check_window(window, data):
+    """Diagnostics only. Never adjust the recommended values or use path data as an NSCF proof."""
+    lo, hi = window["dis_win_min"], window["dis_win_max"]
+    flo, fhi = window["dis_froz_min"], window["dis_froz_max"]
+    nw = int(window["num_wann"])
+    eigen = np.asarray(data.bands)
+    outer = ((eigen >= lo) & (eigen <= hi)).sum(axis=0)
+    frozen = ((eigen >= flo) & (eigen <= fhi)).sum(axis=0)
+    valid = lo <= flo < fhi <= hi and lo < hi
+    fits = valid and int(outer.min()) >= nw >= int(frozen.max())
+    window["path_check"] = {
+        "ordered": valid, "min_outer": int(outer.min()), "max_frozen": int(frozen.max()),
+        "feasible_on_path": fits, "full_nscf_checked": False,
+    }
+    if not fits:
+        window["warnings"].append(
+            f"建议 {window['projection_index']} 仅保留原规则数值，路径检查未通过，不能直接用于计算。"
+            f"窗口有序={valid}，最少外窗带数={outer.min()}，最多冻结带数={frozen.max()}，num_wann={nw}。"
+        )
 
 
 def run_band(ctx: Context, projection_result: Optional[PdosResult] = None) -> None:
-    projection_file = ctx.output_dir / "projection_suggestion.md"
-    if projection_result is not None:
-        fermi = projection_result.fermi_energy
-        recs = [
-            {
-                "index": rec["index"],
-                "num_wann": rec["num_wann"],
-                "projections": rec["projections"],
-            }
-            for rec in projection_result.recommendations
-        ]
-    elif projection_file.exists():
-        fermi, recs = parse_projection_file(projection_file)
-    else:
-        fermi = read_fermi(ctx)
-        recs = manual_num_band_recommendations(ctx)
-    data = read_band(ctx, fermi)
-    stats = band_stats(ctx, data, fermi)
-    write_csv(
-        ctx.output_dir / "dft_band.csv",
-        stats,
-        ["backend", "spin_channel", "band_index", "energy_min_eV", "energy_max_eV", "band_width_eV", "cross_fermi"],
-    )
-    windows = [window_for_recommendation(ctx, stats, rec, fermi) for rec in recs]
-    write_text(ctx.output_dir / "band_suggestion.md", band_markdown(ctx, data, stats, windows, fermi))
+    data, stats, windows, structure, meta = _band_inputs(ctx, projection_result)
+    fermi = meta["fermi_energy"]
+    write_csv(ctx.output_dir / "dft_band.csv", stats,
+              ["backend", "spin_channel", "band_index", "energy_min_eV", "energy_max_eV", "band_width_eV", "cross_fermi"])
+    write_text(ctx.output_dir / "band_suggestion.md", band_markdown(
+        ctx, data, stats, windows, fermi, structure=structure, source=meta["fermi_source"]))
     plot_band(ctx.output_dir / "dft_band_plot", data, fermi, None, ctx.cfg)
     plot_band_windows(ctx.output_dir / "dft_band_with_window", data, fermi, windows, ctx.cfg)
+    report = dict(meta, formula=structure.formula, elements=structure.elements,
+                  energy_reference="absolute_eV", num_bands=len(stats), num_kpoints=len(data.k_distances),
+                  band_statistics=stats, windows=windows, warnings=list(ctx.warnings))
+    checks.write_report(ctx.output_dir / "band_suggestion.json", report)
 
 
-def band_markdown(ctx: Context, data: BandData, stats: Sequence[Dict[str, object]], windows: Sequence[Dict[str, object]], fermi: float) -> str:
+def validate_core_inputs(ctx: Context) -> dict:
+    """Perform the same selections, integration and window checks without file/plot writes."""
+    if ctx.task not in {"all", "projection", "band"}:
+        raise ValueError(f"未知的核心预检任务：{ctx.task}")
+    summary = {"backend": ctx.backend, "task": ctx.task, "inputs": [], "warnings": []}
+    result = None
+    if ctx.task in {"all", "projection"}:
+        result = _calculate_projection(ctx)
+        meta = result.provenance
+        summary.update(formula=result.structure.formula, spin_mode=result.spin_mode,
+                       num_wann=[rec["num_wann"] for rec in result.recommendations],
+                       projection_input_fingerprint=meta["input_fingerprint"])
+        summary["inputs"].extend(meta["inputs"])
+    if ctx.task in {"all", "band"}:
+        data, stats, windows, structure, meta = _band_inputs(ctx, result)
+        summary.update(formula=structure.formula, num_bands=len(stats), num_kpoints=len(data.k_distances),
+                       num_wann=[w["num_wann"] for w in windows], band_input_fingerprint=meta["input_fingerprint"],
+                       path_checks=[w["path_check"] for w in windows])
+        summary["inputs"].extend(info for info in meta["inputs"] if info not in summary["inputs"])
+        for w in windows:
+            summary["warnings"].extend(w["warnings"])
+    summary.update(fermi_energy=meta["fermi_energy"], fermi_source=meta["fermi_source"])
+    summary["warnings"] = list(dict.fromkeys(ctx.warnings + summary["warnings"]))
+    return summary
+
+
+def band_markdown(ctx: Context, data: BandData, stats: Sequence[Dict[str, object]], windows: Sequence[Dict[str, object]], fermi: float,
+                  structure=None, source=None) -> str:
     all_warnings = list(ctx.warnings)
     for window in windows:
         all_warnings.extend(str(item) for item in window.get("warnings", []))
-    structure = parse_vasp_structure(ctx.input_dir) if ctx.backend == "VASP" else parse_qe_structure(ctx.input_dir)
+    structure = structure or _read_structure(ctx, required=False)
+    source = source or checks.fermi_and_source(ctx)[1]
     lines = [
         "# Band Fitting Suggestion",
         "",
@@ -1135,7 +943,7 @@ def band_markdown(ctx: Context, data: BandData, stats: Sequence[Dict[str, object
         f"- 后端：{ctx.backend}",
         f"- 输入目录：{ctx.input_dir}",
         f"- DFT band 文件：{data.path}",
-        f"- scf.out 或 OUTCAR：{find_first(ctx.input_dir, ['scf.out', 'OUTCAR']) or 'not found'}",
+        f"- Fermi source：{source}",
         "- 能量单位：eV",
         f"- Fermi energy：{fmt_fermi(fermi)} eV",
         f"- 能带数量：{len(data.bands)}",
@@ -1177,114 +985,9 @@ def band_markdown(ctx: Context, data: BandData, stats: Sequence[Dict[str, object
         "## 4. Notes",
         "",
         "- 以上窗口值默认是未扣除 Fermi energy 的绝对能量。",
+        "- 本文保留原来的一位小数截断显示，完整精度见 band_suggestion.json。",
+        "- 路径检查仅覆盖已读入的能带路径，实际计算前仍需用完整 NSCF 网格核对外窗和冻结带数。",
         "- 如果 Wannier90 流程使用相对费米能级的能量窗口，需要手动减去 E_F。",
         "- 本程序只给出初始建议，最终仍需结合 Wannier 拟合能带图人工检查。",
     ]
     return "\n".join(lines) + "\n"
-
-
-def band_plot_options(cfg: Dict[str, str], bands: Sequence[Sequence[float]]) -> Dict[str, object]:
-    flat = [float(value) for band in bands for value in band]
-    auto_ymin = min(flat) if flat else -1.0
-    auto_ymax = max(flat) if flat else 1.0
-    return {
-        "ymin": cfg_float(cfg, "band_plot_ymin", auto_ymin),
-        "ymax": cfg_float(cfg, "band_plot_ymax", auto_ymax),
-        "width": cfg_float(cfg, "band_plot_width", 7.2),
-        "height": cfg_float(cfg, "band_plot_height", 4.8),
-        "linewidth": cfg_float(cfg, "band_plot_linewidth", 0.65),
-        "dpi": int(cfg_float(cfg, "band_plot_dpi", 300)),
-        "show_klabels": cfg_bool(cfg, "band_plot_show_klabels", True),
-        "show_grid": cfg_bool(cfg, "band_plot_show_grid", True),
-    }
-
-
-def plot_band(path_base: Path, data: BandData, fermi: float, window: Optional[Dict[str, object]], cfg: Optional[Dict[str, str]] = None) -> None:
-    setup_plot()
-    opts = band_plot_options(cfg or {}, data.bands)
-    plt.figure(figsize=(float(opts["width"]), float(opts["height"])))
-    for band in data.bands:
-        plt.plot(data.k_distances[: len(band)], band, color="#222222", lw=float(opts["linewidth"]))
-    plt.axhline(fermi, color="red", ls="--", lw=1.0, label="Fermi energy")
-    if window:
-        for key, color in [("dis_win_min", "#4C78A8"), ("dis_win_max", "#4C78A8"), ("dis_froz_min", "#F58518"), ("dis_froz_max", "#F58518")]:
-            plt.axhline(float(window[key]), color=color, ls=":", lw=1.0)
-            plt.text(data.k_distances[-1], float(window[key]), f" {key}={trunc1(float(window[key]))}", fontsize=7, va="center")
-    if data.high_symmetry and bool(opts["show_klabels"]):
-        xs, labels = zip(*data.high_symmetry)
-        plt.xticks(xs, labels)
-        if bool(opts["show_grid"]):
-            for x in xs:
-                plt.axvline(x, color="#BBBBBB", lw=0.5)
-    plt.ylim(float(opts["ymin"]), float(opts["ymax"]))
-    plt.xlabel("k-distance")
-    plt.ylabel("Energy (eV)")
-    plt.title("DFT band")
-    save_fig(path_base, int(opts["dpi"]))
-
-
-def plot_band_windows(path_base: Path, data: BandData, fermi: float, windows: Sequence[Dict[str, object]], cfg: Optional[Dict[str, str]] = None) -> None:
-    if not windows:
-        plot_band(path_base, data, fermi, None, cfg)
-        return
-    setup_plot()
-    opts = band_plot_options(cfg or {}, data.bands)
-    n = len(windows)
-    cols = 2 if n > 1 else 1
-    rows = math.ceil(n / cols)
-    fig, axes = plt.subplots(rows, cols, figsize=(float(opts["width"]) * cols, float(opts["height"]) * rows), squeeze=False)
-    for ax, window in zip(axes.ravel(), windows):
-        for band in data.bands:
-            ax.plot(data.k_distances[: len(band)], band, color="#222222", lw=float(opts["linewidth"]))
-        ax.axhline(fermi, color="red", ls="--", lw=0.9)
-        ax.axhspan(float(window["dis_win_min"]), float(window["dis_win_max"]), color="#4C78A8", alpha=0.12)
-        ax.axhspan(float(window["dis_froz_min"]), float(window["dis_froz_max"]), color="#F58518", alpha=0.18)
-        ax.set_title(f"{', '.join(str(x) for x in window['projections'])}; num_wann={window['num_wann']}", fontsize=10)
-        ax.set_xlabel("k-distance")
-        ax.set_ylabel("Energy (eV)")
-        ax.set_ylim(float(opts["ymin"]), float(opts["ymax"]))
-        ax.text(0.01, 0.98, f"win [{trunc1(float(window['dis_win_min']))}, {trunc1(float(window['dis_win_max']))}]\nfroz [{trunc1(float(window['dis_froz_min']))}, {trunc1(float(window['dis_froz_max']))}]", transform=ax.transAxes, va="top", fontsize=8)
-        if data.high_symmetry and bool(opts["show_klabels"]):
-            xs, labels = zip(*data.high_symmetry)
-            ax.set_xticks(xs, labels)
-            if bool(opts["show_grid"]):
-                for x in xs:
-                    ax.axvline(x, color="#BBBBBB", lw=0.5)
-    for ax in axes.ravel()[len(windows) :]:
-        ax.axis("off")
-    plt.tight_layout()
-    plt.savefig(path_base.with_suffix(".png"), dpi=int(opts["dpi"]), facecolor="white")
-    plt.savefig(path_base.with_suffix(".pdf"), dpi=int(opts["dpi"]), facecolor="white")
-    plt.close(fig)
-
-
-def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Auxiliary Wannier Band Fitting")
-    parser.add_argument("--task", choices=["projection", "band", "all"], default=None)
-    parser.add_argument("--backend", choices=["VASP", "QE", "EPW", "vasp", "qe", "epw"], default=None)
-    return parser.parse_args()
-
-
-def main() -> int:
-    try:
-        ctx = make_context(parse_args())
-        projection_result = None
-        if ctx.task in {"projection", "all"}:
-            projection_result = run_projection(ctx)
-        if ctx.task in {"band", "all"}:
-            run_band(ctx, projection_result)
-        if ctx.warnings:
-            write_text(ctx.output_dir / "warnings.log", "\n".join(dict.fromkeys(ctx.warnings)) + "\n")
-        print(f"Backend: {ctx.backend}")
-        print(f"Task: {ctx.task}")
-        print(f"Input directory: {ctx.input_dir}")
-        print(f"Output directory: {ctx.output_dir}")
-        print("Done.")
-        return 0
-    except Exception as exc:
-        print("ERROR: %s" % exc, file=sys.stderr)
-        return 1
-
-
-if __name__ == "__main__":
-    raise SystemExit(main())

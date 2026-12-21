@@ -1,0 +1,19 @@
+{
+  "backend": "QE",
+  "formula": "MgB2",
+  "calculation": "Archived 16x16x12 QE / Wannier90 reference",
+  "fermi_energy_ev": 9.7031,
+  "mesh": [16, 16, 12],
+  "num_bands": 32,
+  "reference_num_wann": 6,
+  "reference_fit_window_relative_ev": [-1, 1],
+  "near_rmse_ev": 0.010602168536283223,
+  "near_max_ev": 0.03540524641789844,
+  "quality": "warning",
+  "validation_status": "review",
+  "reference_dft_crossings": 3,
+  "reference_wannier_crossings": 3,
+  "scope_num_wann": [6, 7, 9],
+  "scope_windows_per_group": 9,
+  "eigenvalues_sha256": "54b0b06ac8d0ef72f0458bca036d0c1c0431776a9cbac07b860ed1e72f35efc6"
+}

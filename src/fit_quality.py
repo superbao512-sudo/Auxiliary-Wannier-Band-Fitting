@@ -11,6 +11,7 @@ import re
 import sys
 from dataclasses import dataclass
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
@@ -25,11 +26,9 @@ except Exception as exc:
     raise SystemExit(1)
 
 
-APP_ROOT = Path(__file__).resolve().parents[1]
-from .default_inputs import DEFAULT_INPUTS_DAT
-from . import workspace
-FLOAT_RE = r"[-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:[Ee][-+]?\d+)?"
-DEFAULT_INPUTS = DEFAULT_INPUTS_DAT
+from . import __version__, workspace, projection_validation
+from .config import read_settings
+from .fit_validation import alignment_diagnostics, crossing_diagnostics, file_record, write_json
 
 
 @dataclass
@@ -69,198 +68,101 @@ class FitResult:
     quality: str
     suggestions: List[str]
     warnings: List[str]
+    diagnostics: Dict[str, object]
+    validation_status: str
 
 
-def bool_cfg(config: configparser.ConfigParser, section: str, key: str, default: bool) -> bool:
-    if not config.has_option(section, key):
-        return default
-    return config.get(section, key).split("#", 1)[0].strip().lower() in {"1", "true", "yes", "on", "y"}
+def text_cfg(config, section, key, default):
+    return config.get(section, key, fallback=default).strip()
 
 
-def float_cfg(config: configparser.ConfigParser, section: str, key: str, default: float) -> float:
-    if not config.has_option(section, key):
-        return default
-    value = config.get(section, key).split("#", 1)[0].strip()
-    if value.lower() == "auto":
-        return default
+def bool_cfg(config, section, key, default):
+    value = text_cfg(config, section, key, str(default)).lower()
+    if value not in {"0", "false", "no", "off", "n", "1", "true", "yes", "on", "y"}:
+        raise ValueError(f"{key} 不是有效布尔值：{value}")
+    return value in {"1", "true", "yes", "on", "y"}
+
+
+def _number(value: str, key: str) -> float:
     try:
-        return float(value)
-    except ValueError:
-        return default
+        number = float(value.replace("D", "E").replace("d", "e"))
+    except ValueError as exc:
+        raise ValueError(f"{key} 无法解析为数值：{value}") from exc
+    if not math.isfinite(number):
+        raise ValueError(f"{key} 不是有限数值：{value}")
+    return number
 
 
-def optional_float_cfg(config: configparser.ConfigParser, section: str, key: str) -> Optional[float]:
-    if not config.has_option(section, key):
-        return None
-    value = config.get(section, key).split("#", 1)[0].strip()
-    if value.lower() == "auto" or not value:
-        return None
-    try:
-        return float(value)
-    except ValueError:
-        return None
+def optional_float_cfg(config, section, key):
+    value = text_cfg(config, section, key, "auto")
+    return None if value.lower() == "auto" else _number(value, key)
 
 
-def text_cfg(config: configparser.ConfigParser, section: str, key: str, default: str) -> str:
-    if not config.has_option(section, key):
-        return default
-    return config.get(section, key).split("#", 1)[0].strip()
-
-
-def ensure_input_dat(path: Path) -> None:
-    if not path.exists():
-        path.write_text(DEFAULT_INPUTS, encoding="utf-8", newline="\n")
-        return
-    text = path.read_text(encoding="utf-8", errors="ignore")
-    additions: List[str] = []
-    if "[read dat]" not in text:
-        additions.append(DEFAULT_INPUTS.split("[fit_check]", 1)[0].rstrip())
-    if "[fit_check]" not in text:
-        additions.append("[fit_check]" + DEFAULT_INPUTS.split("[fit_check]", 1)[1].rstrip())
-    if additions:
-        text = text.rstrip() + "\n\n" + "\n\n".join(additions) + "\n"
-    if additions:
-        path.write_text(text, encoding="utf-8")
+def float_cfg(config, section, key, default):
+    value = optional_float_cfg(config, section, key)
+    return default if value is None else value
 
 
 def load_config() -> configparser.ConfigParser:
-    workspace.require_workspace()
-    path = workspace.config_path()
-    parser = configparser.ConfigParser(inline_comment_prefixes=("#",))
-    parser.optionxform = str
-    text = path.read_text(encoding="utf-8", errors="ignore")
-    section_start = text.find("[read dat]")
-    if section_start >= 0:
-        parser.read_string(text[section_start:])
-    else:
-        parser.read_string(DEFAULT_INPUTS)
+    # Use the same literal filename and inline-comment rules as features 1 and 2.
+    values = read_settings(workspace.INPUT_DAT)
+    parser = configparser.ConfigParser(interpolation=None)
+    parser.read_dict({"read dat": values, "fit_check": values})
     return parser
-
-
-def candidate_dirs(backend: str) -> List[Path]:
-    backend = backend.upper()
-    dirs = [workspace.backend_input_dir(backend)]
-    if backend == "EPW":
-        dirs.append(workspace.backend_input_dir("QE"))
-    return [path for path in dirs if path.exists()]
 
 
 def resolve_project_file(path_text: str) -> Path:
     path = Path(path_text).expanduser()
     if not path.is_absolute():
         path = workspace.USER_WORK / path
-    resolved = path.resolve()
-    try:
-        resolved.relative_to(workspace.USER_WORK.resolve())
-    except ValueError as exc:
-        raise ValueError(f"不允许读取 user_work 目录以外的文件：{resolved}") from exc
-    return resolved
+    if not path.is_file():
+        raise FileNotFoundError(f"找不到指定的能带文件：{path}")
+    return path.resolve()
+
+
+def _select_file(backend: str, user_path: Optional[str], patterns, description: str) -> Path:
+    if user_path and user_path.lower() != "auto":
+        return resolve_project_file(user_path)
+    directory = workspace.backend_input_dir(backend.upper())
+    matches = sorted({path.resolve() for pattern in patterns for path in directory.glob(pattern) if path.is_file()})
+    if not matches:
+        raise FileNotFoundError(f"{directory} 缺少 {description} 文件：{', '.join(patterns)}")
+    if len(matches) > 1:
+        raise ValueError(f"{description} 文件不唯一，请指定路径：{', '.join(map(str, matches))}")
+    return matches[0]
 
 
 def find_dft_band(backend: str, user_path: Optional[str]) -> Path:
-    if user_path and user_path.lower() != "auto":
-        path = resolve_project_file(user_path)
-        if path.exists():
-            return path
-        raise FileNotFoundError(f"DFT 能带文件不存在：{path}")
-    names = ["BAND.dat"] if backend.upper() == "VASP" else ["band.dat.gnu"]
-    for directory in candidate_dirs(backend):
-        for name in names:
-            path = directory / name
-            if path.exists():
-                return path.resolve()
-    raise FileNotFoundError(f"未找到 {backend} DFT 本征能带文件：{', '.join(names)}")
+    patterns = ("BAND.dat", "Band.dat", "band.dat") if backend.upper() == "VASP" else ("band.dat.gnu",)
+    return _select_file(backend, user_path, patterns, "DFT")
 
 
 def find_wannier_band(backend: str, user_path: str) -> Path:
-    if user_path and user_path.lower() != "auto":
-        path = resolve_project_file(user_path)
-        if path.exists():
-            return path
-        raise FileNotFoundError(f"Wannier 拟合能带文件不存在：{path}")
-    matches: List[Path] = []
-    for directory in candidate_dirs(backend):
-        matches.extend(path for path in directory.glob("*_band.dat") if path.is_file())
-    if not matches:
-        raise FileNotFoundError("未找到 Wannier 拟合能带文件：*_band.dat")
-    matches = sorted(set(matches), key=lambda path: path.stat().st_mtime, reverse=True)
-    if len(matches) > 1:
-        print("发现多个 Wannier 拟合能带候选文件：")
-        for path in matches:
-            print(f"  - {path}")
-        print(f"当前自动选择最近修改文件：{matches[0]}")
-    return matches[0].resolve()
+    return _select_file(backend, user_path, ("*_band.dat",), "Wannier")
 
 
-def read_fermi_energy(backend: str, dft_path: Path) -> float:
-    search_dirs = [dft_path.parent, *candidate_dirs(backend)]
-    if backend.upper() == "VASP":
-        for directory in search_dirs:
-            path = directory / "OUTCAR"
-            if not path.exists():
-                continue
-            value = None
-            for line in path.read_text(encoding="utf-8", errors="ignore").splitlines():
-                if "E-fermi" in line:
-                    try:
-                        value = float(line.split(":", 1)[1].split()[0])
-                    except (IndexError, ValueError):
-                        pass
-            if value is not None:
-                return value
-    else:
-        for directory in search_dirs:
-            path = directory / "scf.out"
-            if not path.exists():
-                continue
-            for line in path.read_text(encoding="utf-8", errors="ignore").splitlines():
-                if "Fermi energy is" in line:
-                    try:
-                        return float(line.split("Fermi energy is", 1)[1].split()[0])
-                    except (IndexError, ValueError):
-                        pass
-    return 0.0
+def _backend_setting(config, backend, key):
+    value = text_cfg(config, "read dat", key, "auto")
+    if value.lower() == "auto":
+        return "auto"
+    path = Path(value).expanduser()
+    return str(path if path.is_absolute() else workspace.backend_input_dir(backend) / path)
 
 
-def parse_fermi_from_markdown(path: Path) -> Optional[float]:
-    if not path.exists():
-        return None
-    text = path.read_text(encoding="utf-8", errors="ignore")
-    patterns = [
-        r"Fermi_energy\s*=\s*(%s)" % FLOAT_RE,
-        r"Fermi\s+energy\s*[:：]\s*(%s)" % FLOAT_RE,
-    ]
-    for pattern in patterns:
-        match = re.search(pattern, text, re.I)
-        if match:
-            try:
-                return float(match.group(1).replace("D", "E"))
-            except ValueError:
-                continue
-    return None
-
-
-def resolve_fit_fermi_energy(config: configparser.ConfigParser, backend: str, dft_path: Path) -> Tuple[float, str]:
-    value_text = text_cfg(config, "fit_check", "fit_fermi_energy", "auto")
-    if value_text.lower() != "auto":
-        try:
-            return float(value_text.replace("D", "E")), "manual fit_check.fit_fermi_energy"
-        except ValueError as exc:
-            raise ValueError(f"fit_fermi_energy 手动值无法解析：{value_text}") from exc
-
-    output_dir = workspace.backend_output_dir(backend.upper())
-    candidates = [
-        output_dir / "projection_suggestion.md",
-        output_dir / "band_suggestion.md",
-    ]
-    existing = sorted((path for path in candidates if path.exists()), key=lambda item: item.stat().st_mtime, reverse=True)
-    for path in existing:
-        fermi = parse_fermi_from_markdown(path)
-        if fermi is not None:
-            return fermi, f"auto from {path.name}"
-
-    fallback = read_fermi_energy(backend, dft_path)
-    return fallback, "auto fallback from OUTCAR/scf.out because function 1/2 output was not found"
+def resolve_fit_fermi_energy(config, backend: str, dft_path: Path) -> Tuple[float, str]:
+    value = optional_float_cfg(config, "fit_check", "fit_fermi_energy")
+    if value is not None:
+        return value, f"manual fit_fermi_energy ({workspace.INPUT_DAT})"
+    # Resolve explicit files like features 1 and 2. In auto mode use only
+    # the current DFT directory, never historical reports or another backend.
+    key = "vasp_outcar_file" if backend == "VASP" else "qe_scf_out"
+    ctx = SimpleNamespace(backend=backend, input_dir=dft_path.parent,
+                          cfg={key: _backend_setting(config, backend, key)})
+    try:
+        return projection_validation.fermi_and_source(ctx)
+    except (FileNotFoundError, ValueError) as exc:
+        detail = str(exc).replace("fermi_energy", "fit_fermi_energy")
+        raise type(exc)(f"{detail} 功能三请提供同源输出文件或显式设置 fit_fermi_energy。") from exc
 
 
 def read_vasp_formula(directory: Path) -> Tuple[str, List[str]]:
@@ -295,91 +197,58 @@ def build_input_warnings(backend: str, dft_path: Path, wannier_path: Path) -> Li
         element_match = any(element.lower() in name_tokens for element in elements)
         if formula != "unknown" and formula.lower() not in name and not element_match:
             warnings.append(
-                f"VASP 输入结构为 {formula}，但当前 Wannier 文件名为 {wannier_path.name}，可能不是同一体系。"
+                f"VASP 输入结构为 {formula}，文件名 {wannier_path.name} 无法确认材料，请核对 Wannier 数据来源。"
             )
     return warnings
 
 
-def split_two_column_blocks(path: Path) -> Tuple[List[np.ndarray], List[np.ndarray]]:
-    blocks: List[List[Tuple[float, float]]] = []
-    current: List[Tuple[float, float]] = []
-    last_x: Optional[float] = None
-    lines = path.read_text(encoding="utf-8", errors="ignore").splitlines()
-    has_band_index = any("Band-Index" in line for line in lines)
-    for raw in lines:
-        line = raw.strip()
-        if not line:
-            if current and not has_band_index:
-                blocks.append(current)
-                current = []
-                last_x = None
-            continue
-        if line.startswith("#"):
-            if "Band-Index" in line and current:
-                blocks.append(current)
-                current = []
-                last_x = None
-            continue
-        parts = line.split()
-        if len(parts) < 2:
-            continue
-        try:
-            x = float(parts[0].replace("D", "E"))
-            y = float(parts[1].replace("D", "E"))
-        except ValueError:
-            continue
-        if not has_band_index and last_x is not None and x < last_x - 1e-10 and current:
-            blocks.append(current)
-            current = []
-        current.append((x, y))
-        last_x = x
-    if current:
-        blocks.append(current)
-    xs = [np.array([point[0] for point in block], dtype=float) for block in blocks if block]
-    ys = [np.array([point[1] for point in block], dtype=float) for block in blocks if block]
-    if xs:
-        base_x = xs[0]
-        aligned_xs: List[np.ndarray] = []
-        aligned_ys: List[np.ndarray] = []
-        for x_values, y_values in zip(xs, ys):
-            if len(x_values) == len(base_x) and np.allclose(x_values[::-1], base_x, rtol=1e-6, atol=1e-8):
-                aligned_xs.append(x_values[::-1])
-                aligned_ys.append(y_values[::-1])
-            else:
-                aligned_xs.append(x_values)
-                aligned_ys.append(y_values)
-        xs, ys = aligned_xs, aligned_ys
-    return xs, ys
-
-
 def read_band_file(path: Path) -> BandSet:
-    text = path.read_text(encoding="utf-8", errors="ignore")
-    if "Band-Index" in text:
-        xs, ys = split_two_column_blocks(path)
-        if not ys:
-            raise ValueError(f"无法解析二维能带数据：{path}")
-        min_points = min(len(y) for y in ys)
-        return BandSet(path=path, x=xs[0][:min_points], bands=np.array([y[:min_points] for y in ys], dtype=float))
-    rows: List[List[float]] = []
-    for raw in text.splitlines():
+    """Read columns or blocks, preserving legitimate VASPKIT reversed blocks."""
+    lines = path.read_text(encoding="utf-8-sig").splitlines()
+    indexed = any("Band-Index" in raw for raw in lines)
+    blocks = []
+    current = []
+    width = None
+    for lineno, raw in enumerate(lines, 1):
         line = raw.strip()
         if not line or line.startswith("#"):
+            if current and ((indexed and "Band-Index" in line) or (not indexed and not line and width == 2)):
+                blocks.append(current)
+                current = []
             continue
-        try:
-            rows.append([float(part.replace("D", "E")) for part in line.split()])
-        except ValueError:
-            continue
-    if not rows:
-        raise ValueError(f"能带文件没有可读取数值：{path}")
-    widths = {len(row) for row in rows}
-    if max(widths) > 2 and len(widths) == 1:
-        arr = np.array(rows, dtype=float)
-        return BandSet(path=path, x=arr[:, 0], bands=arr[:, 1:].T)
-    xs, ys = split_two_column_blocks(path)
-    if not ys:
-        raise ValueError(f"无法解析二维能带数据：{path}")
-    min_points = min(len(y) for y in ys)
-    return BandSet(path=path, x=xs[0][:min_points], bands=np.array([y[:min_points] for y in ys], dtype=float))
+        columns = line.split("#", 1)[0].split()
+        if width is None:
+            width = len(columns)
+        if width < 2 or len(columns) != width or (indexed and width != 2):
+            raise ValueError(f"{path}:{lineno} 能带列数错误或不一致")
+        row = [_number(v, f"{path}:{lineno}") for v in columns]
+        if not indexed and width == 2 and current and row[0] < current[-1][0] - 1e-10:
+            blocks.append(current)
+            current = []
+        current.append(row)
+    if current:
+        blocks.append(current)
+    if not blocks:
+        raise ValueError(f"能带文件没有有效数据：{path}")
+    x = np.array(blocks[0], dtype=float)[:, 0]
+    if x.size < 2 or x[-1] <= x[0] or np.any(np.diff(x) < 0):
+        raise ValueError(f"{path} 的 k 网格需单调且具有非零跨度")
+    arrays = []
+    for i, block in enumerate(blocks, 1):
+        arr = np.array(block, dtype=float)
+        if len(arr) != len(x):
+            raise ValueError(f"{path} 第 {i} 个能带块的 k 点数不一致，拒绝截断")
+        if np.allclose(arr[::-1, 0], x, rtol=1e-6, atol=1e-8):
+            arr = arr[::-1]
+        if not np.allclose(arr[:, 0], x, rtol=1e-6, atol=1e-8):
+            raise ValueError(f"{path} 第 {i} 个能带块的 k 网格不一致")
+        arrays.append(arr[:, 1:].T)
+    bands = np.vstack(arrays)
+    for line in lines:
+        counts = re.search(r"NKPTS\s*&\s*NBANDS\s*:\s*(\d+)\s+(\d+)", line)
+        if counts and (int(counts.group(1)), int(counts.group(2))) != (len(x), len(bands)):
+            raise ValueError(f"{path} 与头部声明的 NKPTS 或 NBANDS 不一致")
+    return BandSet(path=path, x=x, bands=bands)
 
 
 def convert_to_absolute_energy(
@@ -527,19 +396,53 @@ def classify_quality(
     return "warning", basis, suggestions
 
 
-def run_fit_quality(backend: str, config: configparser.ConfigParser, dft_arg: Optional[str], wannier_arg: Optional[str]) -> FitResult:
+def _prepare_inputs(backend, config, dft_arg, wannier_arg):
     backend = backend.upper()
     read_key = {"VASP": "vasp_fit_band", "QE": "qe_fit_band", "EPW": "epw_fit_band"}[backend]
-    dft_path = find_dft_band(backend, dft_arg)
+    dft_key = "vasp_band_file" if backend == "VASP" else "qe_band_gnu"
+    dft_path = find_dft_band(backend, dft_arg or _backend_setting(config, backend, dft_key))
     wannier_path = find_wannier_band(backend, wannier_arg or text_cfg(config, "read dat", read_key, "auto"))
-    input_warnings = build_input_warnings(backend, dft_path, wannier_path)
+    if dft_path.samefile(wannier_path):
+        raise ValueError("DFT 和 Wannier 输入指向同一文件，不能自比较")
+    warnings = build_input_warnings(backend, dft_path, wannier_path)
+    if dft_path.parent != wannier_path.parent:
+        warnings.append("DFT 和 Wannier 文件位于不同目录，请核实体系、参数和能量参考。")
     dft = read_band_file(dft_path)
     wannier = read_band_file(wannier_path)
     fermi, fermi_source = resolve_fit_fermi_energy(config, backend, dft_path)
-    dft_bands, wannier_bands, energy_note = normalize_fit_energies(backend, dft.bands, wannier.bands, fermi)
-    dft = BandSet(dft.path, dft.x, dft_bands)
-    wannier = BandSet(wannier.path, wannier.x, wannier_bands)
-    aligned_x, factor, method = align_x(dft, wannier, config)
+    dft.bands, wannier.bands, energy_note = normalize_fit_energies(backend, dft.bands, wannier.bands, fermi)
+    aligned, factor, method = align_x(dft, wannier, config)
+    if method == "highsym" or (method == "least_squares" and len(dft.x) != len(wannier.x)):
+        warnings.append(f"原始 {method} 选项在此采用端点比例，路径证据另行检查。")
+        method = "endpoint"
+    key = "vasp_klabels_file" if backend == "VASP" else "qe_kpath_file"
+    marker = _backend_setting(config, backend, key)
+    marker_path = None if marker == "auto" else resolve_project_file(marker)
+    diagnostics = alignment_diagnostics(backend, dft, wannier, aligned, factor, warnings, marker_path)
+    near_window = float_cfg(config, "fit_check", "near_fermi_window", 2.0)
+    if near_window <= 0 or not np.any(np.abs(dft.bands - fermi) <= near_window):
+        raise ValueError("DFT 数据在指定的费米能级附近没有有效采样，不能以全窗口代替")
+    if bool_cfg(config, "fit_check", "align_y", False):
+        warnings.append("本次显式开启 align_y，评分包含整体能量平移。")
+    return dft, wannier, fermi, fermi_source, energy_note, aligned, factor, method, warnings, diagnostics
+
+
+def validate_fit_inputs(args):
+    """Read-only checks. No output directories, reports or plots are created."""
+    backend = args.backend.upper()
+    dft, wannier, ef, source, _, _, factor, method, warnings, diagnostics = _prepare_inputs(
+        backend, load_config(), getattr(args, "dft_band", None), getattr(args, "wannier_band", None))
+    return {"backend": backend, "dft_path": str(dft.path), "wannier_path": str(wannier.path),
+            "dft_bands": len(dft.bands), "wannier_bands": len(wannier.bands),
+            "dft_kpoints": len(dft.x), "wannier_kpoints": len(wannier.x),
+            "fermi_energy": ef, "fermi_source": source, "align_factor": float(factor),
+            "align_method": method, "warnings": warnings, "diagnostics": diagnostics}
+
+
+def run_fit_quality(backend: str, config: configparser.ConfigParser, dft_arg: Optional[str], wannier_arg: Optional[str]) -> FitResult:
+    backend = backend.upper()
+    (dft, wannier, fermi, fermi_source, energy_note, aligned_x, factor, method,
+     input_warnings, diagnostics) = _prepare_inputs(backend, config, dft_arg, wannier_arg)
     nband = min(dft.bands.shape[0], wannier.bands.shape[0])
     wannier_interp_all = interpolate_bands(aligned_x, wannier.bands[:nband], dft.x)
     finite_for_metric = np.concatenate([dft.bands.ravel(), wannier_interp_all.ravel()])
@@ -563,8 +466,14 @@ def run_fit_quality(backend: str, config: configparser.ConfigParser, dft_arg: Op
     metric_mask = (dft_match >= metric_min) & (dft_match <= metric_max)
     near_window = max(float_cfg(config, "fit_check", "near_fermi_window", 2.0), 1e-12)
     near_mask = np.abs(dft_match - fermi) <= near_window
-    overall_values = errors[metric_mask] if np.any(metric_mask) else errors
-    near_values = errors[near_mask] if np.any(near_mask) else overall_values
+    if not np.any(metric_mask):
+        raise ValueError("指定的误差统计窗口内无匹配的 DFT 样本")
+    if not np.any(near_mask):
+        raise ValueError("匹配能带在费米能级附近没有有效采样，拒绝以整体误差替代")
+    if not np.isfinite(errors).all():
+        raise ValueError("能带误差包含非有限数值")
+    overall_values = errors[metric_mask]
+    near_values = errors[near_mask]
     tolerance = float_cfg(config, "fit_check", "fermi_tolerance", 0.02)
     dft_cross = crossing_count(dft_match, fermi, tolerance)
     wannier_cross = crossing_count(wannier_interp, fermi, tolerance)
@@ -587,7 +496,12 @@ def run_fit_quality(backend: str, config: configparser.ConfigParser, dft_arg: Op
     near = rmse(near_values)
     near_abs_max = max_abs(near_values)
     quality, quality_basis, suggestions = classify_quality(overall, overall_abs_max, near, near_abs_max, crossing_consistent, config)
-    suggestions.extend(input_warnings)
+    coverage = crossing_diagnostics(dft.bands, wannier.bands + y_shift, matched_indices,
+                                    fermi, tolerance, input_warnings)
+    diagnostics.update(coverage)
+    diagnostics.update(near_sample_count=int(near_values.size), metric_sample_count=int(overall_values.size),
+                       fermi_tolerance=tolerance)
+    status = "fail" if not coverage["coverage_ok"] else ("review" if input_warnings else "pass")
     return FitResult(
         backend=backend,
         dft=dft,
@@ -617,6 +531,8 @@ def run_fit_quality(backend: str, config: configparser.ConfigParser, dft_arg: Op
         quality=quality,
         suggestions=suggestions,
         warnings=input_warnings,
+        diagnostics=diagnostics,
+        validation_status=status,
     )
 
 
@@ -660,7 +576,7 @@ def plot_fit_bands(result: FitResult, config: configparser.ConfigParser, output_
         plt.ylim(ymin, ymax)
     plt.xlabel("Aligned k-distance")
     plt.ylabel("Energy / eV")
-    plt.title(f"DFT vs Wannier band ({result.quality})")
+    plt.title(f"DFT vs Wannier (score: {result.quality}, checks: {result.validation_status})")
     plt.legend()
     return save_current_figure(output_dir / "dft_vs_wannier_band", config)
 
@@ -732,7 +648,17 @@ def write_fit_report(result: FitResult, config: configparser.ConfigParser, outpu
             f"| {row['band_index']} | {float(row['rmse']):.6g} | {float(row['max_error']):.6g} | "
             f"{row['dft_cross_fermi']} | {row['wannier_cross_fermi']} |"
         )
-    lines += ["", "## 5. 最终判断", "", f"**{result.quality}**", ""]
+    d = result.diagnostics
+    lines += ["", "## 5. 原始评分与独立检查", "", f"原始评分 **{result.quality}**",
+              f"独立检查 **{result.validation_status}**", "",
+              f"- 高对称点证据 {d['path_evidence']['status']}",
+              f"- k 点数（DFT / Wannier） {d['dft_kpoints']} / {d['wannier_kpoints']}",
+              f"- 对齐后端点残差 {d['endpoint_residual']}",
+              f"- 近费米样本数 {d['near_sample_count']}",
+              f"- 全部 DFT 穿费米能带 {d['all_dft_crossing_bands']}",
+              f"- 全部 Wannier 穿费米能带 {d['all_wannier_crossing_bands']}",
+              f"- 未匹配的 DFT 穿费米能带 {d['unmatched_dft_crossing_bands']}",
+              "穿费米带数沿用原版能量范围及容差规则，不等于逐个交点匹配或三维费米面验证。", ""]
     if result.warnings:
         lines += ["## 6. Warnings", ""]
         lines.extend(f"- {item}" for item in result.warnings)
@@ -740,7 +666,7 @@ def write_fit_report(result: FitResult, config: configparser.ConfigParser, outpu
     if result.suggestions:
         lines += ["## 7. 修改建议", ""]
         lines.extend(f"- {item}" for item in result.suggestions)
-    else:
+    elif result.validation_status == "pass" and result.quality == "good":
         lines.append("当前阈值下拟合质量较好。")
     path = output_dir / "fit_quality_report.md"
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
@@ -756,10 +682,30 @@ def print_summary(result: FitResult, outputs: Sequence[Path]) -> None:
     print(f"RMSE: {result.overall_rmse:.6g} eV")
     print(f"最大误差: {result.overall_max:.6g} eV")
     print(f"费米面交叉是否一致: {result.crossing_consistent}")
-    print(f"最终判断: {result.quality}")
+    print(f"原始评分: {result.quality}；独立检查: {result.validation_status}")
+    for item in result.warnings:
+        print(f"WARNING: {item}")
     print("输出文件路径:")
     for path in outputs:
         print(f"  {path}")
+
+
+def write_fit_json(result, config, output_dir):
+    keys = ("backend", "fermi_energy", "fermi_source", "energy_note", "align_factor", "align_method",
+            "y_shift", "metric_energy_min", "metric_energy_max", "near_fermi_window", "quality_basis",
+            "matched_dft_indices", "overall_rmse", "overall_max", "near_rmse", "near_max",
+            "dft_cross_count", "wannier_cross_count", "crossing_consistent", "per_band", "quality",
+            "validation_status", "diagnostics", "warnings", "suggestions")
+    data = {key: getattr(result, key) for key in keys}
+    sources = {"dft": file_record(result.dft.path), "wannier": file_record(result.wannier.path),
+               "config": file_record(workspace.INPUT_DAT)}
+    if not result.fermi_source.startswith("manual "):
+        sources["fermi"] = file_record(result.fermi_source)
+    data.update(schema_version=1, version=__version__, sources=sources, energy_unit="eV",
+                metric_focus=text_cfg(config, "fit_check", "metric_focus", "fermi"),
+                max_allowed_rmse=float_cfg(config, "fit_check", "max_allowed_rmse", 0.05),
+                max_allowed_near_fermi_error=float_cfg(config, "fit_check", "max_allowed_near_fermi_error", 0.03))
+    return write_json(output_dir / "fit_quality.json", data)
 
 
 def run_feature_three(args: argparse.Namespace) -> int:
@@ -767,46 +713,12 @@ def run_feature_three(args: argparse.Namespace) -> int:
     if not bool_cfg(config, "fit_check", "enable", True):
         print("fit_check.enable = false，已跳过拟合质量分析。")
         return 0
+    result = run_fit_quality(args.backend, config, getattr(args, "dft_band", None), getattr(args, "wannier_band", None))
     output_dir = workspace.backend_output_dir(args.backend.upper())
     output_dir.mkdir(parents=True, exist_ok=True)
-    try:
-        result = run_fit_quality(args.backend, config, args.dft_band, args.wannier_band)
-    except Exception as exc:
-        print(f"错误：{exc}")
-        return 1
-    outputs: List[Path] = [write_fit_report(result, config, output_dir)]
+    outputs = [write_fit_report(result, config, output_dir)]
     outputs.extend(plot_fit_bands(result, config, output_dir))
     outputs.extend(plot_fit_errors(result, config, output_dir))
+    outputs.append(write_fit_json(result, config, output_dir))
     print_summary(result, outputs)
     return 0
-
-
-def menu() -> int:
-    text = """功能选择：
-
-    1) 费米面轨道贡献
-    2) 拟合能带建议
-    3) 拟合质量分析
-    4) 拟合扫描/拟合检查
-    5) 仅初始化目录和 input.dat
-    6) 退出
-       请输入功能编号："""
-    try:
-        choice = input(text).strip()
-    except EOFError:
-        print("\n未收到输入，已退出。")
-        return 0
-    if choice == "3":
-        backend = input("请输入后端 VASP/QE/EPW（默认 QE）：").strip() or "QE"
-        args = argparse.Namespace(backend=backend.upper(), dft_band=None, wannier_band=None)
-        return run_feature_three(args)
-    if choice == "5":
-        workspace.init_workspace()
-        print(f"已初始化 user_work 和 input.dat: {workspace.USER_WORK}")
-        return 0
-    if choice == "6":
-        print("已退出。")
-        return 0
-    print("当前阶段仅完整实现功能三；请选择 3 进行拟合质量分析。")
-    return 0
-

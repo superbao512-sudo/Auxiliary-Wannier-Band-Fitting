@@ -1,0 +1,17 @@
+54b0b06ac8d0ef72f0458bca036d0c1c0431776a9cbac07b860ed1e72f35efc6  first_calculation/mgb2.eig
+a63d6a3788e32ce048e77205c6000fca9d8c552ea2a5e8fa75856e9b86e884b0  first_calculation/mgb2.win
+cc93c34be3ad2a63d7e2537c0ed2d68af78309408f9828b0b2eb048bfc12a9b2  input.dat
+fcabca463fc32155475440f85b08e75ba5000d34bdc04c365ceb3aa1372f34e8  inputs-file/QE/band.dat.gnu
+937ec5d75a37a1609d6ed3b0f899160889cc16b0ebe252e37e3654e3d38db6d0  inputs-file/QE/bands.out
+1e6742b59708efaffb9c0758247e3dad8aadc00039f96eca898aa45eff6630e8  inputs-file/QE/mgb2.pdos_atm#1(Mg)_wfc#1(s)
+1cd48cf49bd37b30905844182a8be0bb992c671543f16dd5cf16dfc9181463c4  inputs-file/QE/mgb2.pdos_atm#1(Mg)_wfc#2(p)
+10dbffc5cdb610409c33baf943d46204022eccf1f404d8a9c1a745e1e1eb3c2e  inputs-file/QE/mgb2.pdos_atm#1(Mg)_wfc#3(s)
+33c1624cbf86aea8298f73f0cd97b4b0e8dc0e985ca4bcc41cf7ab2e4c004d18  inputs-file/QE/mgb2.pdos_atm#2(B)_wfc#1(s)
+df3aaff419732c5574a9b624bfcba0545a02d1218289a746197bc8f547c5cba4  inputs-file/QE/mgb2.pdos_atm#2(B)_wfc#2(p)
+33c1624cbf86aea8298f73f0cd97b4b0e8dc0e985ca4bcc41cf7ab2e4c004d18  inputs-file/QE/mgb2.pdos_atm#3(B)_wfc#1(s)
+df3aaff419732c5574a9b624bfcba0545a02d1218289a746197bc8f547c5cba4  inputs-file/QE/mgb2.pdos_atm#3(B)_wfc#2(p)
+edf9b84683ae44646ee2d8a85d221af440ccc58a0f140254cea27116c5cc228c  inputs-file/QE/mgb2_band.dat
+d6719a3f94ee4824e179dcc8304b221fef49cdcf54a7f0c8a3c4110131ef6e16  inputs-file/QE/mgb2_band.labelinfo.dat
+9e76bdc87a7c1dc3b8ac6b6638c6432340f700bf9ed5a0badf0954c4bf48496e  inputs-file/QE/scf.in
+70ac845794a423af242e01389e48da30e7532f9677bf08fd9ea41032d2bd9e72  inputs-file/QE/scf.out
+ed0433ea09379ff6f5d53dcc4fb6a99266b2e33c8ab6daed645e73a77d03f1ba  scope.json

@@ -1,0 +1,10 @@
+{
+  "seed": "first_calculation/mgb2",
+  "dft_band": "inputs-file/QE/band.dat.gnu",
+  "projection_report": "outputs-file/QE/projection_suggestion.json",
+  "target_relative_ev": [-1.0, 1.0],
+  "extend_shells": 1,
+  "step_ev": 0.5,
+  "points_per_axis": 3,
+  "edge_margin_ev": 0.05
+}

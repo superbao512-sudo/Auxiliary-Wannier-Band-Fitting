@@ -1,248 +1,200 @@
-#!/usr/bin/env python
+#!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""Command-line entry point for Auxiliary Wannier Band Fitting."""
-
+"""AWBF 1.1 CLI and bilingual menu. Window scans can run explicitly selected Wannier90 cases."""
 from __future__ import annotations
 
 import argparse
+import json
 import sys
 from pathlib import Path
-from typing import Optional, Sequence
 
-from src import fit_quality
-from src import utils as core
-from src import workspace
+from src import __version__, workspace as ws
+from src.config import read_settings
+from src.provenance import Run
+from src.validation import check_and_record
 
-
-def parse_entry_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Auxiliary Wannier Band Fitting")
-    parser.add_argument(
-        "--task",
-        choices=["projection", "band", "all", "fit_quality", "fit_check", "init", "menu"],
-        default="menu",
-    )
-    parser.add_argument("--backend", choices=["VASP", "QE", "EPW", "vasp", "qe", "epw"], default="QE")
-    parser.add_argument("--dft-band", default=None, help="Feature 3: DFT band file; default is auto.")
-    parser.add_argument("--wannier-band", default=None, help="Feature 3: Wannier *_band.dat file; default is auto.")
-    return parser.parse_args(argv)
+ANALYSES = ("projection", "band", "all", "fit_quality", "fit_check")
+TASKS = ANALYSES + ("check", "init", "menu", "scan")
 
 
-def choose_language() -> str:
-    text = """请选择中文还是英文模式：
-  1) 中文
-  2) English
-请输入编号："""
+def parse_entry_args(argv=None):
+    p = argparse.ArgumentParser(description="Auxiliary Wannier Band Fitting " + __version__,
+                                epilog="all = projection + band. fit_quality reads existing Wannier bands.")
+    p.add_argument("--version", action="version", version="AWBF " + __version__)
+    p.add_argument("--task", choices=TASKS, help="Default: menu, or task from -in.")
+    p.add_argument("--backend", choices=ws.BACKENDS, type=str.upper, help="Overrides backend in input.dat.")
+    p.add_argument("--workdir", help="Directory containing input.dat (default: user_work beside AWBF.py or awbf.x).")
+    p.add_argument("-in", "--input", dest="control", metavar="FILE",
+                   help="Read a control file. Without --workdir use its parent as workspace.")
+    p.add_argument("--for-task", choices=ANALYSES, help="Select the operation to verify with --task check.")
+    p.add_argument("--dft-band", help="Explicit DFT file for fit_quality.")
+    p.add_argument("--wannier-band", help="Explicit Wannier band file for fit_quality.")
+    p.add_argument("--scan-action", choices=("scope", "prepare", "run", "rank", "refine"), help="Operation for --task scan.")
+    p.add_argument("--scan-dir", help="Directory for scan inputs and results.")
+    p.add_argument("--scan-spec", help="JSON specification for scope, prepare or refine.")
+    p.add_argument("--refine-dir", help="Output directory for the refinement decision and optional next plan.")
+    p.add_argument("--scan-case", help="Single case ID to run or to use as a refinement center.")
+    p.add_argument("--wannier-exe", help="Path to an existing standalone Wannier90 executable.")
+    return p.parse_args(argv)
+
+
+def _run_core(args, run):
+    from src import utils as core
+    ctx = core.make_context(args)
     try:
-        choice = input(text).strip()
-    except EOFError:
-        return "zh"
-    return "en" if choice == "2" else "zh"
-
-
-def main_banner(lang: str) -> str:
-    if lang == "en":
-        return """================================================================================
-                    Auxiliary Wannier Band Fitting
---------------------------------------------------------------------------------
-Features:
-1. Read DFT/Wannier band files.
-2. Analyze band min/max values and Fermi crossings.
-3. Suggest Wannier90 projections from PDOS/projections.
-4. Suggest num_wann, num_bands, dis_win and dis_froz.
-5. Check Wannier fitting quality and output good/warning/bad.
-6. Optionally generate fitting scan scripts.
-================================================================================
-Function menu:
-  1) Fermi-level orbital contribution
-  2) Band fitting suggestion
-  3) Fitting quality analysis
-  4) Fitting scan/check
-  5) Initialize user_work and input.dat only
-  0) Exit
-Enter function number:"""
-    return """================================================================================
-                    辅助 Wannier 能带拟合
-             Auxiliary Wannier Band Fitting
---------------------------------------------------------------------------------
-功能：
-1. 读取 DFT/Wannier 能带文件。
-2. 统计每条能带 min/max 和费米面交叉情况。
-3. 根据 PDOS/投影给出 Wannier90 projections 建议。
-4. 自动推荐 num_wann、num_bands、dis_win、dis_froz。
-5. 检查 Wannier 拟合质量并输出 good/warning/bad。
-6. 可选生成窗口扫描脚本。
-================================================================================
-功能选择：
-  1) 费米面轨道贡献
-  2) 拟合能带建议
-  3) 拟合质量分析
-  4) 拟合扫描/拟合检查
-  5) 仅初始化目录和 input.dat
-  0) 退出
-请输入功能编号："""
-
-
-def select_backend(lang: str) -> Optional[str]:
-    text = (
-        "请选择计算软件/数据来源：\n  1) VASP\n  2) QE\n  3) EPW\n请输入编号："
-        if lang == "zh"
-        else "Select code/data source:\n  1) VASP\n  2) QE\n  3) EPW\nEnter number:"
-    )
-    try:
-        choice = input(text).strip()
-    except EOFError:
-        return None
-    return {"1": "VASP", "2": "QE", "3": "EPW"}.get(choice)
-
-
-def print_uninitialized(lang: str) -> None:
-    if lang == "en":
-        print(
-            "Incomplete user_work workspace was not detected.\n"
-            "Please choose feature 5 first: initialize user_work and input.dat.\n"
-            "Then place calculation files under inputs-file/VASP, inputs-file/QE or inputs-file/EPW."
-        )
-        return
-    print(
-        "未检测到完整 user_work 工作目录。\n"
-        "请先选择功能 5：仅初始化目录和 input.dat。\n"
-        "初始化后，将计算文件放入 inputs-file/VASP、inputs-file/QE 或 inputs-file/EPW。"
-    )
-
-
-def initialize_workspace(lang: str) -> None:
-    created_inputs = workspace.init_workspace()
-    if lang == "en":
-        print("Created/checked the following workspace:")
-        print()
-        print("user_work/")
-        print("|-- input.dat%s" % ("" if created_inputs else "  (exists, kept)"))
-        print("|-- inputs-file/")
-        print("|   |-- VASP/")
-        print("|   |-- QE/")
-        print("|   `-- EPW/")
-        print("`-- outputs-file/")
-        print("    |-- VASP/")
-        print("    |-- QE/")
-        print("    `-- EPW/")
-    else:
-        print("已构建以下目录结构：")
-        print()
-        print("user_work/")
-        print("├── input.dat%s" % ("" if created_inputs else "  (已存在，已保留)"))
-        print("├── inputs-file/")
-        print("│   ├── VASP/")
-        print("│   ├── QE/")
-        print("│   └── EPW/")
-        print("└── outputs-file/")
-        print("    ├── VASP/")
-        print("    ├── QE/")
-        print("    └── EPW/")
-    print()
-    if lang == "en":
-        print("Place calculation files in:")
-    else:
-        print("请将对应计算软件的能带、费米能、投影或 PDOS 文件放入：")
-    for backend in workspace.BACKENDS:
-        print(f"  {workspace.backend_input_dir(backend).relative_to(workspace.USER_WORK).as_posix()}/")
-
-
-def show_run_log(backend: str, lang: str) -> None:
-    config = workspace.config_path()
-    input_dir = workspace.backend_input_dir(backend)
-    output_dir = workspace.backend_output_dir(backend)
-    if lang == "en":
-        print(f"Reading {config.relative_to(workspace.APP_ROOT).as_posix()} ...")
-        print(f"Scanning {input_dir.relative_to(workspace.USER_WORK).as_posix()} ...")
-    else:
-        print(f"正在读取 {config.relative_to(workspace.APP_ROOT).as_posix()} ...")
-        print(f"正在扫描 {input_dir.relative_to(workspace.USER_WORK).as_posix()} ...")
-    files = sorted(path.name for path in input_dir.iterdir() if path.is_file()) if input_dir.exists() else []
-    expected = {
-        "VASP": ["BAND.dat", "OUTCAR", "PDOS_*.dat", "*_band.dat"],
-        "QE": ["band.dat.gnu", "scf.out", "*.pdos.pdos_atm*", "*_band.dat"],
-        "EPW": ["band.dat.gnu", "scf.out", "*_band.dat"],
-    }[backend]
-    print(("已读取：" if lang == "zh" else "Found:") + (" " + ", ".join(files) if files else " none"))
-    missing = []
-    for item in expected:
-        if "*" in item:
-            if not list(input_dir.glob(item)):
-                missing.append(item)
-        elif item not in files:
-            missing.append(item)
-    print(("缺失：" if lang == "zh" else "Missing:") + (" " + ", ".join(missing) if missing else " none"))
-    output_dir.mkdir(parents=True, exist_ok=True)
-
-
-def run_core_task(task: str, backend: str) -> int:
-    sys.argv = [sys.argv[0], "--task", task, "--backend", backend.upper()]
-    return core.main()
-
-
-def run_selected(choice: str, backend: str) -> int:
-    if choice == "1":
-        return run_core_task("projection", backend)
-    if choice == "2":
-        return run_core_task("band", backend)
-    if choice == "3":
-        args = argparse.Namespace(backend=backend, dft_band=None, wannier_band=None)
-        return fit_quality.run_feature_three(args)
-    print("功能 4 暂未实现。")
+        result = core.run_projection(ctx) if args.task in ("projection", "all") else None
+        if args.task in ("band", "all"):
+            core.run_band(ctx, result)
+    finally:
+        run.data["warnings"].extend(ctx.warnings)
+        warnings_file = ctx.output_dir / "warnings.log"
+        if ctx.output_dir.is_dir() and (ctx.warnings or warnings_file.is_file()):
+            core.write_text(warnings_file, "".join(w + "\n" for w in dict.fromkeys(ctx.warnings)))
     return 0
 
 
-def menu() -> int:
-    lang = choose_language()
+def _collect_results(args, run):
+    summaries = {"projection": ["projection_suggestion"], "band": ["band_suggestion"],
+                 "all": ["projection_suggestion", "band_suggestion"],
+                 "fit_quality": ["fit_quality"], "fit_check": ["fit_quality"]}
+    for name in summaries.get(args.task, []):
+        data = json.loads((run.out / (name + ".json")).read_text(encoding="utf-8"))
+        run.data["warnings"].extend(data.get("warnings", []))
+        run.data.setdefault("results", {})[name] = {
+            key: data[key] for key in ("fermi_energy", "fermi_source", "quality", "validation_status",
+                                      "input_fingerprint", "near_rmse", "overall_rmse") if key in data}
+
+
+def execute(args, cfg, lang="zh"):
+    if args.task == "scan":
+        from src import scan
+        ws.require_workspace()
+        return scan.execute(args)
+    scan_options = (args.scan_action, args.scan_dir, args.scan_spec, args.scan_case, args.wannier_exe, args.refine_dir)
+    if any(scan_options):
+        raise ValueError("Scan arguments require --task scan")
+    run = Run(args)
+    rc, problem = 1, None
+    try:
+        if args.task == "init":
+            created = ws.init_workspace()
+            print(("Created" if created else "Kept") + " input.dat: " + str(ws.INPUT_DAT))
+            print("Inputs:", ws.INPUTS_FILE, "\nOutputs:", ws.OUTPUTS_FILE)
+            rc = 0
+        else:
+            ws.require_workspace()
+            if args.for_task and args.task != "check":
+                raise ValueError("--for-task 需与 --task check 一起使用")
+            target = args.for_task or (cfg.get("task", "all").lower() if args.task == "check" else args.task)
+            if (args.dft_band or args.wannier_band) and target not in ("fit_check", "fit_quality"):
+                raise ValueError("显式能带路径仅用于 fit_quality 或其预检")
+            if target in ("projection", "all", "band") and cfg.get("fermi_energy", "auto").lower() != "auto":
+                run.data["warnings"].append("手动指定 fermi_energy = " + cfg["fermi_energy"] + " eV，请核实材料和能量参考。")
+            print(f"AWBF {__version__} | {args.backend} | {args.task} | {ws.INPUT_DAT}", file=sys.stderr)
+            if args.task == "check":
+                rc = check_and_record(args, cfg, run)
+            elif args.task in ("fit_quality", "fit_check"):
+                if cfg.get("enable", "true").lower() in {"false", "0", "no", "off", "n"}:
+                    run.data["status"] = "skipped"
+                    print("fit_check.enable = false，跳过拟合质量分析。")
+                    rc = 0
+                else:
+                    from src.fit_quality import run_feature_three
+                    rc = run_feature_three(args)
+            else:
+                rc = _run_core(args, run)
+            if rc == 0 and run.data["status"] != "skipped":
+                _collect_results(args, run)
+            if rc:
+                problem = "任务返回非零状态，请检查输入和标准错误。"
+            elif args.task != "check" and run.data["status"] != "skipped":
+                print("Output directory:", run.out)
+                print("Done.")
+    except (Exception, SystemExit) as exc:
+        rc, problem = 1, str(exc)
+        print("ERROR:", problem, file=sys.stderr)
+    finally:
+        run.data["warnings"] = list(dict.fromkeys(run.data["warnings"]))
+        for warning in run.data["warnings"]:
+            print("WARNING:", warning, file=sys.stderr)
+        run.finish(rc, problem)
+    return rc
+
+
+def menu(args):
+    try:
+        lang = "en" if input("1) 中文   2) English\n> ").strip() == "2" else "zh"
+    except EOFError:
+        return 0
+    actions = {"1": "projection", "2": "band", "3": "fit_quality", "5": "init", "6": "check"}
+    msg = (("1) Orbital contributions and projections\n2) Band and window suggestions\n"
+            "3) Fit quality\n4) Fitting scan\n5) Initialize workspace\n"
+            "6) Check input data\n0) Exit") if lang == "en" else
+           ("1) 费米能级附近轨道贡献与投影推荐\n2) 拟合能带和窗口建议\n3) 拟合质量分析\n"
+            "4) 拟合扫描\n5) 初始化工作区\n6) 检查输入数据\n0) 退出"))
     while True:
         try:
-            choice = input(main_banner(lang)).strip()
+            print(f"\nAWBF {__version__} | {ws.USER_WORK}\n{msg}")
+            choice = input("> ").strip()
+            if choice == "0":
+                print("Exit." if lang == "en" else "已退出。")
+                return 0
+            if choice == "4":
+                item = argparse.Namespace(**vars(args))
+                cfg = ws.configure(args.workdir, args.control)
+                item.backend = args.backend or cfg.get("backend", "QE").upper()
+                item.task = "scan"
+                operation = input("1) Prepare   2) Rank   3) Scope   4) Refine\n> " if lang == "en" else "1) 准备扫描   2) 汇总结果   3) 从首算圈定范围   4) 根据重合度生成细扫\n> ").strip()
+                item.scan_action = {"1": "prepare", "2": "rank", "3": "scope", "4": "refine"}.get(operation)
+                if not item.scan_action:
+                    continue
+                item.scan_dir = input("Scan directory: " if lang == "en" else "扫描目录：").strip()
+                if operation == "4":
+                    item.refine_dir = input("Refinement output directory: " if lang == "en" else "细扫输出目录：").strip()
+                    item.scan_spec = input("Refinement JSON [Enter for defaults]: " if lang == "en"
+                                           else "细扫配置 JSON［回车使用默认值］：").strip() or None
+                else:
+                    item.scan_spec = input("Spec JSON: " if lang == "en" else "扫描 JSON：").strip() if operation in ("1", "3") else None
+                execute(item, cfg, lang)
+                continue
+            if choice not in actions:
+                print("Invalid selection." if lang == "en" else "无效选择。")
+                continue
+            item = argparse.Namespace(**vars(args))
+            item.task, item.for_task = actions[choice], None
+            cfg = ws.configure(args.workdir, args.control)
+            if choice != "5":
+                item.backend = {"1": "VASP", "2": "QE", "3": "EPW"}.get(
+                    input("1) VASP   2) QE   3) EPW\n> ").strip())
+                if item.backend is None:
+                    print("Invalid backend." if lang == "en" else "无效后端。")
+                    continue
+                if choice == "6":
+                    item.for_task = {"1": "projection", "2": "band", "3": "fit_quality", "": "all"}.get(
+                        input("1) projection   2) band   3) fit_quality   [Enter] all\n> ").strip())
+                    if not item.for_task:
+                        print("Invalid selection." if lang == "en" else "无效选择。")
+                        continue
+            execute(item, cfg, lang)
         except EOFError:
-            print("\n未收到输入，已退出。" if lang == "zh" else "\nNo input received. Exit.")
             return 0
-        if choice == "0":
-            print("已退出。" if lang == "zh" else "Exit.")
-            return 0
-        if choice == "5":
-            initialize_workspace(lang)
-            continue
-        if choice not in {"1", "2", "3", "4"}:
-            print("请输入有效功能编号。" if lang == "zh" else "Please enter a valid function number.")
-            continue
-        if not workspace.is_initialized():
-            print_uninitialized(lang)
-            continue
-        backend = select_backend(lang)
-        if backend is None:
-            print("后端选择无效。" if lang == "zh" else "Invalid backend selection.")
-            continue
-        show_run_log(backend, lang)
-        try:
-            run_selected(choice, backend)
         except Exception as exc:
-            print(f"错误：{exc}" if lang == "zh" else f"Error: {exc}")
-        print()
+            print("ERROR:", exc, file=sys.stderr)
 
 
-def main(argv: Optional[Sequence[str]] = None) -> int:
+def main(argv=None):
     args = parse_entry_args(argv)
-    args.backend = args.backend.upper()
-    if args.task == "menu":
-        return menu()
-    if args.task == "init":
-        initialize_workspace("zh")
-        return 0
-    if not workspace.is_initialized():
-        print_uninitialized("zh")
-        return 1
     try:
-        if args.task in {"fit_quality", "fit_check"}:
-            return fit_quality.run_feature_three(args)
-        return run_core_task(args.task, args.backend)
+        cfg = ws.configure(args.workdir, args.control)
+        args.backend = args.backend or cfg.get("backend", "QE").upper()
+        args.task = args.task or (cfg.get("task", "all").lower() if args.control else "menu")
+        if args.task == "menu":
+            return menu(args)
+        return execute(args, cfg)
     except Exception as exc:
-        print(f"错误：{exc}", file=sys.stderr)
+        print("ERROR:", exc, file=sys.stderr)
         return 1
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    sys.exit(main())

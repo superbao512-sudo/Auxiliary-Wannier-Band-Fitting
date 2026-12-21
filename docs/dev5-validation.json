@@ -1,0 +1,34 @@
+{
+  "source": {
+    "near_rmse_ev": 0.010602168536283223,
+    "near_max_ev": 0.03540524641789844,
+    "scope_groups": [
+      6,
+      7,
+      9
+    ],
+    "plot_formats": [
+      "png",
+      "pdf"
+    ]
+  },
+  "linux-x86_64": {
+    "near_rmse_ev": 0.010602168536283223,
+    "near_max_ev": 0.03540524641789844,
+    "scope_groups": [
+      6,
+      7,
+      9
+    ],
+    "plot_formats": [
+      "png",
+      "pdf"
+    ]
+  },
+  "refine": {
+    "candidate": "c003",
+    "default_overlap": 1.0,
+    "strict_overlap": 0.689873417721519,
+    "new_windows": 8
+  }
+}

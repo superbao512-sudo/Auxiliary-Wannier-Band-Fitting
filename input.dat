@@ -3,17 +3,17 @@
 # =============================================================
 # 本文件是辅助 Wannier 能带拟合程序的总控制文件。
 # 程序启动后首先读取本文件，并根据这里的设置决定读取哪个后端、执行哪个任务、输出哪些文件。
-# 所有相对路径默认相对于当前运行目录；绝对路径会被直接使用。
+# input_root 和 output_root 以工作区为基准。--workdir 指向含 input.dat 的目录。
 # 所有能量默认单位为 eV；所有图示数据默认使用未扣除费米能级的绝对能量。
-# EPW是基于QE计算的能带和DOS分析的，故功能一和功能二输入参数一样。
+# EPW 所需的同体系 QE 输出请放在 EPW 输入目录，禁止自动借用其他材料的 QE 子目录。
 
 # -------------------------------------------------------------
 # [general]：全局控制区
 # -------------------------------------------------------------
 backend = VASP                         # 当前解析的数据后端；允许值为 VASP、QE、EPW。
-input_root = ./inputs-file             # 输入文件根目录；相对于 user_work，程序会在该目录下寻找 VASP、QE、EPW 子目录。
-output_root = ./outputs-file           # 输出文件根目录；相对于 user_work，结果写入该目录下对应后端子目录。
-task = all                             # projection / band / all。
+input_root = ./inputs-file             # 输入文件根目录；相对于工作区，程序会在该目录下寻找 VASP、QE、EPW 子目录。
+output_root = ./outputs-file           # 输出文件根目录；相对于工作区，结果写入该目录下对应后端子目录。
+task = all                             # projection / band / all / fit_quality / check。all 只合并前两项。
 
 # -------------------------------------------------------------
 # 功能一、费米面附近轨道贡献参数
@@ -31,8 +31,8 @@ orbital_anisotropy_ratio = 3.0         # 分轨道各向异性阈值。
 # [vasp]：VASP 文件读取参数
 # -------------------------------------------------------------
 vasp_structure_file = auto             # auto 表示自动搜索 POSCAR 或 CONTCAR。
-vasp_fermi_energy = manual,OUTCAR      # manual 优先，其次 OUTCAR。
-fermi_energy = 4                    # 手动费米能级；auto 表示从输出文件读取。
+vasp_fermi_energy = manual,OUTCAR      # 保留字段。请通过 fermi_energy 设置投影和选窗参考。
+fermi_energy = auto                   # 功能一、二从同一后端的 OUTCAR 或 scf.out 读取；手动指定时请核实来源。
 vasp_pdos = PDOS_*.dat                 # VASP PDOS 文件匹配规则。
 vasp_outcar_file = auto                # auto 表示自动查找 OUTCAR。
 spin_mode = auto                       # auto 表示从文件判断。
@@ -41,7 +41,7 @@ spin_mode = auto                       # auto 表示从文件判断。
 # [qe]：QE / EPW 文件读取参数
 # -------------------------------------------------------------
 qe_structure_file = scf.in             # QE 结构信息来源。
-qe_fermi_energy = manual,scf.out       # manual 优先，其次 scf.out。
+qe_fermi_energy = manual,scf.out       # 保留字段。请通过 fermi_energy 设置投影和选窗参考。
 qe_scf_in = auto                       # auto 表示自动搜索 scf.in。
 qe_scf_out = auto                      # auto 表示自动搜索 scf.out。
 qe_pdos = auto                         # auto 表示自动匹配 *.pdos.pdos_atm* 文件。
@@ -92,19 +92,19 @@ qe_fit_band = auto       # QE 模式默认读取：DFT 本征能带 band.dat.gnu
 epw_fit_band = auto      # EPW 模式默认读取：DFT 本征能带 band.dat.gnu；Wannier 拟合能带 *_band.dat。
 
 [fit_check]
-enable = true                   # 是否启用拟合质量检查；true 表示读取 DFT 与 Wannier 能带并计算误差，false 表示只给参数建议不做对比。
-fit_fermi_energy = auto         # 功能三使用的费米能级；auto 表示读取功能一/二输出，也可手动写入数值，如 5.9512。
+enable = true                   # false 时跳过拟合质量任务，不产生新评分。
+fit_fermi_energy = auto               # 功能三从当前 DFT 数据的计算输出读取。缺失时须明确指定数值。
 align_x = auto                  # Wannier 与 DFT 能带横坐标缩放因子；auto 表示自动估计，也可手动写入如 0.985，用于解决横坐标长度不一致问题。
-align_x_method = endpoint       # 横坐标自动对齐方法；endpoint 表示用两端长度比例，least_squares 表示用最小二乘匹配，highsym 表示用高对称点位置匹配。
+align_x_method = endpoint       # endpoint 按端点比例。least_squares 仅等点数时使用，highsym 仍按端点比例并提示。
 align_y = false                 # 是否允许能量整体平移；一般应为 false，拟合质量默认使用绝对能量标尺。
 metric_energy_min = auto        # 拟合误差统计能量下限，单位 eV；auto 表示使用完整绝对能量范围。
 metric_energy_max = auto        # 拟合误差统计能量上限，单位 eV；auto 表示使用完整绝对能量范围。
-metric_focus = fermi            # 拟合误差关注区域；fermi 表示重点检查费米附近，full 表示检查全显示窗口，selected 表示只检查选定能带。
+metric_focus = fermi            # fermi 优先检查费米附近，full 与 selected 沿用相同的全窗口评分分支。
 near_fermi_window = 1           # 费米能级附近统计窗口半宽，单位 eV；使用 E_F +/- near_fermi_window。
 fermi_tolerance = 0.02          # 费米交叉容许误差，单位 eV；用于判断 Wannier 是否正确复现穿过费米能级的能带。
 max_allowed_rmse = 0.05         # 目标窗口允许的最大 RMSE，单位 eV；低于该值可认为整体拟合较好。
 max_allowed_near_fermi_error = 0.03  # 费米附近允许的最大误差，单位 eV。
-max_allowed_crossing_shift = 0.03    # 费米面交叉位置允许偏移；可按横坐标归一化距离或等效能量判断，超过该值应标记为 warning 或 bad。
+max_allowed_crossing_shift = 0.03    # 原版保留字段，暂不参与评分。
 check_band_crossing_count = true     # 是否检查穿过费米能级的能带条数是否一致；true 表示若 DFT 与 Wannier 费米交叉数量不同，应判为严重问题。
 
 # 画图参数

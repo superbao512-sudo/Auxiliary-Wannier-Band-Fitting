@@ -1,0 +1,46 @@
+{
+  "count_num_wann": {
+    "file": "empirical.py",
+    "sha256": "21b464510234c6afebad16aaa5e273f0604a790467a02dd543bb93d249396950"
+  },
+  "choose_until": {
+    "file": "empirical.py",
+    "sha256": "8d2bacd4f0d6f24592cb0b92437ed737f8e00317e65228f0a372679af097e2db"
+  },
+  "anisotropy_projection": {
+    "file": "empirical.py",
+    "sha256": "ae35437a15cac1adbb7c2084f7ac52d5f8c17d6e0a7b678789e7a74d51628193"
+  },
+  "build_recommendations": {
+    "file": "empirical.py",
+    "sha256": "c44f6089f13f4b9c6e1a644169c4f4ceb9d2da73b40e0040a07f6b8df051485e"
+  },
+  "find_gap_below": {
+    "file": "empirical.py",
+    "sha256": "4f402eeb4248a529f9f6382f8fa8882c1c90eab229068519f3f4a5cb95aaf6cd"
+  },
+  "window_for_recommendation": {
+    "file": "empirical.py",
+    "sha256": "415717c3468c80db545b9527d1ee3d376f448a39a0376bc5ad06f5c7c5521b0f"
+  },
+  "match_dft_bands": {
+    "file": "fit_quality.py",
+    "sha256": "f37cda4da5630e43621237c62de26893c13cfc4eac8ac0ad6aa825ef08eff80e"
+  },
+  "crossing_count": {
+    "file": "fit_quality.py",
+    "sha256": "1587c32b65d6e9e58d19811d6088e7d1ced6474e51fdc5dcbde6842dd681e3ba"
+  },
+  "classify_quality": {
+    "file": "fit_quality.py",
+    "sha256": "66977c96ed169c239c903a1416ae0c3699864c7feb38d29dd4a62152d6a16e46"
+  },
+  "rmse": {
+    "file": "fit_quality.py",
+    "sha256": "d7a987757fabe059ce72b75752f199d7c85cfb370f1ec43536aab09b1282edff"
+  },
+  "max_abs": {
+    "file": "fit_quality.py",
+    "sha256": "7339a60f909957fa7c87a42ae16d1674943548d78d1657e10b03aca51eba9ed2"
+  }
+}
