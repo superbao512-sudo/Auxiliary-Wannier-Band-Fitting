@@ -1,5 +1,18 @@
 # AI 代理调用 AWBF
 
+## 安装调用 skill
+
+仓库的 `skills/awbf/` 可以作为独立 skill 交给其他 AI。支持 Codex 的环境可将整个目录复制到 `~/.codex/skills/awbf`，然后使用 `$awbf` 调用。其他代理可读取 `skills/awbf/SKILL.md`，并运行其准备脚本。
+
+~~~bash
+python3 skills/awbf/scripts/prepare_workspace.py \
+  --workspace /path/to/new_analysis --backend EPW --task fit_quality \
+  --awbf-root /path/to/Auxiliary-Wannier-Band-Fitting \
+  --source /path/to/read_only_calculation
+~~~
+
+它生成标准目录、默认 `input.dat`、扫描设置和 `awbf-request.json`。缺项时状态为 `waiting_for_inputs`，补齐后用 `--check` 刷新为 `ready_for_preflight`，再调用 AWBF 做内容预检。源目录用于只读列出候选文件。[skill 使用流程](skills/awbf/SKILL.md)
+
 AWBF 的命令行和 JSON 文件可以直接接入 AI 代理、Python 脚本或工作流调度器。以下流程使用已安装的 awbf 命令。源码入口可以替换为 python3 -B /path/to/AWBF.py。
 
 ## 任务与授权

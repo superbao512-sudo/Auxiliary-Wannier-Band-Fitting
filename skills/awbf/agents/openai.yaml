@@ -1,0 +1,4 @@
+interface:
+  display_name: "AWBF 拟合助手"
+  short_description: "准备 VASP、QE、EPW 工作区并调用 AWBF 分析与扫描"
+  default_prompt: "使用 $awbf 准备材料工作区和默认输入，检查 VASP、QE 或 EPW 数据，列出缺项并等待后续授权。"

@@ -48,6 +48,7 @@ awbf --backend QE --task all
 - [MgB₂ 16×16×12 示例、数据和预期结果](examples/MgB2/README.md)
 - [发行版本和验收结果](RELEASE.md)
 - [AI 代理调用说明](AI_USAGE.md)
+- [可安装的 AWBF skill](skills/awbf/SKILL.md)，支持 VASP、QE、EPW 默认工作区和待输入清单。
 
 源码目录包含原有经验规则及其回归检查。安装与示例采用相对项目路径。Wannier90 引擎和本地 Slurm 脚本由计算环境提供。
 
